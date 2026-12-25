@@ -50,3 +50,7 @@ jobs:
         run: python -X utf8 -B -m unittest discover -s tests -v
       - name: Board interaction and platform launch paths
         run: node tests/test_mod.mjs
+      - name: Isolated Pi SDK with an in-memory provider
+        run: |
+          npm install --ignore-scripts --no-save --no-package-lock --no-audit --no-fund @earendil-works/pi-coding-agent@1.10.0
+          npm run test:pi

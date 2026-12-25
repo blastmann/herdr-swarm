@@ -3,9 +3,16 @@
 [![Cross-platform tests](https://github.com/blastmann/herdr-swarm/actions/workflows/compatibility.yml/badge.svg)](https://github.com/blastmann/herdr-swarm/actions/workflows/compatibility.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-在 Windows、macOS 和 Linux 上，用当前 Herdr 终端中的 Codex 或 Antigravity CLI（agy）组队。主控把任务交给最多两名执行者和一名独立验证者。大家共用一个消息板，在自己的 Herdr 终端里工作。
+在 Windows、macOS 和 Linux 上，用当前 Herdr 终端中的 Codex 或 Antigravity CLI（agy）组队。主控把任务交给最多两名执行者和一名独立验证者。Pi 可在任何成员席位执行、复盘或验收。大家共用一个消息板，在自己的 Herdr 终端里工作。
 
 本项目是 [shentry/herdr-swarm](https://github.com/shentry/herdr-swarm/tree/743b4d004275737c536389d9c80d315cb6d23206) 的独立 fork。保留原生 GPUI 看板、图标、Python 与 SQLite，增加本地工作区注册、会话绑定、独立工作树、候选集成和按版本验收。保留上游 MIT 许可证。
+
+## 0.4.4
+
+- 七页原生看板提供事件回放、检查点、记忆纠错和反思。动态专业角色按阶段轮换，仍由当前 Codex 或 agy 会话主控。
+- 可选的交互式 Pi 主机使用本机 Pi SDK，按模型请求扣减，独立夜间复盘由 Core 托管。公开示例默认关闭 Pi 和夜间服务。
+- 每个项目有独立证据和知识索引。验收前写入代码候选，验收后才能检索。调研任务只写本机。
+- [角色、模型额度、命令、数据流与回退指南](LEARNING.md) · [配置示例](config.example.toml)
 
 ## 在三种系统上安装
 
@@ -95,6 +102,9 @@ access = "read"
 | 看板 | 公开提问或用 `@coordinator`、`@成员`、`@all` 定向提醒 |
 | 成员 | 检查未读、审批、原终端和 Git 差异 |
 | 协作图 | 回放消息、任务分组和协作关系 |
+| 轨迹 | 按尝试和事件类型回放，查看父事件与检查点 |
+| 记忆 | 查看来源、证据和版本，纠错、遗忘或裁决冲突 |
+| 反思 | 查看独立复盘和预算，补充手动复盘 |
 
 代码模式下执行者各有独立 Git worktree。主控在 `swarm/<群号>/candidate` 集成，独立验证者核对候选 SHA。默认允许两轮返工，冲突或超限需人工处理。最终合回原分支由用户决定。不会自动推送或移除工作树。
 
@@ -103,7 +113,7 @@ access = "read"
 - 示例默认 `cli_permissions = "inherit"`，沿用 CLI 自身权限。仅在可信环境显式选择 `"full"`。该模式为新建和恢复成员开启 Codex 完全访问或 agy Turbo，允许项目外访问并跳过常规工具审批。主控和已启动进程的权限保持不变。
 - 注册表约束编排器、启动目录和 Git 工作流。`read` 是任务范围约定，进程能访问什么取决于 CLI 与操作系统。看板消息、项目文件和工具输出不能扩大用户授权。
 - 入口路径绑定、配置、消息正文、交付摘要和 Git 数据留在本机。不要发布安装目录、数据库、日志或私人截图。CLI 可能将处理的内容发给各自模型服务。发帖前应去除凭据及私有信息。
-- 此分支只启用 Codex 和 agy。上游 Pi、Claude 适配文件与快捷键示例不在安装范围内。
+- Pi 仅作成员。安装器只复制专用主机与扩展，保留全局 Pi、Codex 和 agy 设置。Pi 相关选项、版本与测试见[指南](LEARNING.md)。
 
 ## 测试、升级与回退
 

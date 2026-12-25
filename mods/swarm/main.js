@@ -1,4 +1,4 @@
-// homeManager Swarm · 总览、公开看板、成员和协作图
+// homeManager Swarm · 原生协作看板
 import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import {
   h_flex,
@@ -51,6 +51,9 @@ function displayText(value) {
     .replace(/(?:\b[A-Za-z]:[\\/]|\\\\|~[\\/]|\/(?:Users|home|root|private|tmp|var|mnt|repo|workspace)\/)[^\r\n]*/gi, "[路径已隐藏]")
     .replace(/\bt[0-9][a-z0-9]*\b/gi, "[终端]");
 }
+
+const JOURNAL = { trace: "轨迹", memory: "记忆", reflection: "反思" };
+const TABS = ["overview", "board", "members", "graph", ...Object.keys(JOURNAL)];
 
 function needsStartupApproval(member) {
   return /启动待授权|待授权或启动未就绪|startup approval/i.test(member.delivery_error || "");
@@ -348,7 +351,7 @@ export default class SwarmPanel extends View {
     this.overlayId = p.overlay || null;
     this.paneId = p.pane;
     this.width = this.overlayId ? 780 : 420;
-    this.tab = p.tab || "overview"; // "overview" | "board" | "members" | "graph"
+    this.tab = TABS.includes(p.tab) ? p.tab : "overview";
     this.graphMode = "hive";
     this.drawer = null;
 
@@ -402,6 +405,10 @@ export default class SwarmPanel extends View {
     });
 
     // Retained inputs
+    this.journalInput = InputState.new({ placeholder: "输入修订正文或复盘摘要" });
+    this.journalInput.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
+    this.journalInput.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
+    this.resetJournal();
     this.searchInput = InputState.new({ placeholder: "搜索帖子" });
     this.searchInput.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
     this.searchInput.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
@@ -434,26 +441,18 @@ export default class SwarmPanel extends View {
         } else if (cmd === "board") {
           run("mod.open", { name: "swarm" });
         } else if (cmd === "board-tab") {
-          this.tab = "board";
-          this.drawer = null;
-          cx.notify();
+          this.switchTab("board", cx);
         } else if (cmd === "mentions") {
-          this.tab = "graph";
           this.graphMode = "mentions";
-          this.drawer = null;
-          cx.notify();
+          this.switchTab("graph", cx);
         } else if (cmd === "hive") {
-          this.tab = "graph";
           this.graphMode = "hive";
-          this.drawer = null;
-          cx.notify();
+          this.switchTab("graph", cx);
         } else if (cmd === "docs") {
           this.drawer = "docs";
           cx.notify();
-        } else if (cmd === "overview" || cmd === "members" || cmd === "graph") {
-          this.tab = cmd;
-          this.drawer = null;
-          cx.notify();
+        } else if (TABS.includes(cmd)) {
+          this.switchTab(cmd, cx);
         }
       }
     });
@@ -629,7 +628,8 @@ export default class SwarmPanel extends View {
   }
 
   async command(args) {
-    if (checking() || !["snapshot", "post", "set", "diff"].includes(args[0])) throw new Error("操作不可用");
+    const memory = args[0] === "memory" && ["forget", "correct", "approve"].includes(args[1]);
+    if (checking() || !(memory || ["snapshot", "post", "set", "diff", "reflect"].includes(args[0]))) throw new Error("操作不可用");
     const { python } = this.binding || await this.installation();
     const res = await exec(python, ["-X", "utf8", "-B", appHome() + "/mods/swarm/swarm.py", ...args]);
     const parsed = JSON.parse(res.stdout);
@@ -642,6 +642,7 @@ export default class SwarmPanel extends View {
     // Invalidate even A → B → A replies, including pending writes and Diff.
     this.generation++;
     this.selectedSwarmId = id;
+    this.resetJournal();
     this.detail = this.diffSnapshot = this.drawer = null;
     this.busy = false;
     this.error = this.memberFilter = this.searchQuery = this.selectedHexId = "";
@@ -983,7 +984,8 @@ export default class SwarmPanel extends View {
     this.error = "";
     cx.spawn(async cx => {
       try {
-        const data = await this.command([action, "--swarm", id, ...options]);
+        const prefix = action === "memory" ? [action, options.shift()] : [action];
+        const data = await this.command([...prefix, "--swarm", id, ...options]);
         if (generation !== this.generation) return;
         onSuccess?.(data, cx);
         this.busy = false;
@@ -1044,6 +1046,7 @@ export default class SwarmPanel extends View {
       if (e.key === "escape") {
         this.searchInput.blur();
         this.postInput.blur();
+        this.journalInput.blur();
         this.handle.focus();
         cx.stop_propagation();
         cx.notify();
@@ -1052,6 +1055,7 @@ export default class SwarmPanel extends View {
     }
     if (e.key === "escape") {
       if (this.drawer) { this.drawer = null; cx.stop_propagation(); cx.notify(); return; }
+      if (this.pendingEdit) { this.cancelEdit(); cx.stop_propagation(); cx.notify(); return; }
       if (this.memberFilter || this.searchQuery) {
         this.memberFilter = "";
         this.searchQuery = "";
@@ -1070,6 +1074,18 @@ export default class SwarmPanel extends View {
       return;
     }
     if (e.modifiers?.control || e.modifiers?.platform || e.modifiers?.alt) return;
+    if (/^[1-7]$/.test(e.key)) {
+      this.switchTab(TABS[Number(e.key) - 1], cx);
+      cx.stop_propagation();
+      return;
+    }
+    if (!this.drawer && JOURNAL[this.tab] && e.key !== "q") {
+      if (["j", "down", "k", "up"].includes(e.key)) {
+        this.stepJournal(["j", "down"].includes(e.key) ? 1 : -1, cx);
+        cx.stop_propagation();
+      }
+      return;
+    }
     const posts = this.filteredPosts();
     if (e.key === " " && this.tab === "graph") {
       this.togglePlayback(cx);
@@ -1108,14 +1124,6 @@ export default class SwarmPanel extends View {
         run("terminal.peek", { terminal: target.terminal_address });
         cx.stop_propagation();
       }
-    } else if (e.key === "1") {
-      this.tab = "overview"; this.drawer = null; cx.notify();
-    } else if (e.key === "2") {
-      this.tab = "board"; this.drawer = null; cx.notify();
-    } else if (e.key === "3") {
-      this.tab = "members"; this.drawer = null; cx.notify();
-    } else if (e.key === "4") {
-      this.tab = "graph"; this.drawer = null; cx.notify();
     } else if (e.key === "q" && this.overlayId) {
       closeOverlay(this.overlayId);
       cx.stop_propagation();
@@ -1123,7 +1131,7 @@ export default class SwarmPanel extends View {
   }
 
   // ---------------------------------------------------------------------------
-  // Shared Chrome: Antigravity-style Top Title Bar + Clean Underline 4-Tab Bar
+  // Shared Chrome
   // ---------------------------------------------------------------------------
 
   stateBadge(c, state, compact = false) {
@@ -1344,6 +1352,230 @@ export default class SwarmPanel extends View {
       );
   }
 
+  // Accept both the swarm row and the surrounding active snapshot.
+  field(name) {
+    return this.detail?.swarm?.[name] ?? this.detail?.[name];
+  }
+
+  records(name) {
+    const rows = this.field(name);
+    return Array.isArray(rows) ? rows : [];
+  }
+
+  taskLabel(id) {
+    if (id == null || id === "") return "";
+    // Short task IDs can look like terminal addresses to displayText.
+    const task = this.detail?.tasks?.find(item => item.id === id);
+    return "任务 " + (task?.title || id);
+  }
+
+  memberProfile(c, m) {
+    const parts = [m.specialty, m.stage, this.taskLabel(m.task_id), m.budget_paused && "Pi 配额暂停"];
+    return div().text_size(12).text_color(m.budget_paused ? c.amber : c.muted)
+      .child(displayText(parts.filter(Boolean).join(" · ")));
+  }
+
+  renderBudget(c) {
+    const { used, limit } = this.field("budget");
+    return div().text_size(12).text_color(c.muted)
+      .child(displayText(`Pi 配额 · 已用 ${used ?? "—"} / ${limit ?? "—"}`));
+  }
+
+  switchTab(tab, cx) {
+    if (tab !== this.tab) this.cancelEdit();
+    this.tab = tab;
+    this.drawer = null;
+    this.handle.focus();
+    cx.notify();
+  }
+
+  cancelEdit() {
+    if (this.pendingEdit) {
+      this.journalInput.blur();
+      this.inputFocused = false;
+    }
+    this.pendingEdit = null;
+    this.journalInput.set_value("");
+  }
+
+  resetJournal() {
+    this.cancelEdit();
+    this.journal = {};
+    for (const tab of Object.keys(JOURNAL)) {
+      this.journal[tab] = { kind: null, attempt: null, id: null, checkpoint: null };
+    }
+  }
+
+  journalRows() {
+    const state = this.journal[this.tab];
+    const key = { trace: "events", memory: "memories", reflection: "reflections" }[this.tab];
+    const all = this.records(key);
+    const rows = all.filter(row => (state.kind === null || row.kind === state.kind)
+      && (state.attempt === null || row.attempt === state.attempt));
+    const index = state.id === null ? rows.length - 1 : rows.findIndex(row => row.id === state.id);
+    return { state, all, rows, index, current: rows[index] };
+  }
+
+  stepJournal(delta, cx) {
+    if (this.pendingEdit) return;
+    const { state, rows, index } = this.journalRows();
+    const next = rows[Math.max(0, Math.min(rows.length - 1, index + delta))];
+    if (next) {
+      state.id = next.id;
+      state.checkpoint = null;
+      cx.notify();
+    }
+  }
+
+  confirmEdit(edit, cx) {
+    if (this.pendingEdit !== edit || this.busy || this.drawer || this.tab !== edit.tab
+        || edit.swarm !== this.detail?.swarm?.swarm_id) return;
+    const { action, record } = edit;
+    const text = this.journalInput.value().trim();
+    let args = [action];
+    if (action !== "reflect") {
+      const current = this.journalRows().current;
+      if (!current || JSON.stringify(current) !== record || (action === "approve" && current.status !== "human")) {
+        this.cancelEdit();
+        this.error = "记忆已更新，请重新核对。";
+        cx.notify();
+        return;
+      }
+      args = ["memory", action, "--id", String(current.id)];
+    }
+    if (action === "reflect" || action === "correct") {
+      if (!text || text.includes("\0")) return;
+      const flag = action === "reflect" ? "--summary" : "--body";
+      // Keep leading dashes in user text out of argparse's option parser.
+      if (text.startsWith("-")) args.push(flag + "=" + text);
+      else args.push(flag, text);
+    }
+    this.perform(cx, args, () => {
+      if (this.pendingEdit !== edit) return;
+      if (action === "forget" || action === "reflect") this.journal[edit.tab].id = null;
+      this.cancelEdit();
+    });
+  }
+
+  renderEdit(c, current) {
+    const edit = this.pendingEdit;
+    const labels = { reflect: "记录反思", forget: "忘记这条记忆", correct: "纠错并提交待验", approve: "批准人工权限冲突项" };
+    const input = ["correct", "reflect"].includes(edit.action);
+    const changed = edit.action !== "reflect" && JSON.stringify(current) !== edit.record;
+    return v_flex().id("journal-confirm").gap(10).p(12).rounded(10).bg(c.card)
+      .child(div().font_medium().child(labels[edit.action]))
+      .when(changed, el => el.child(div().text_color(c.amber).child("记忆已更新，请取消后重新核对。")))
+      .when(!changed && edit.action !== "reflect", el =>
+        el.child(div().child(displayText(`#${current.id} · ${current.title}\n${current.body}`))))
+      .when(input && !changed, el => el.child(Input.new(this.journalInput).h(32).px(10).rounded(7)
+        .border(1).border_color(c.border).bg(c.inputBg).text_size(12.5).text_color(c.fg)))
+      .child(h_flex().gap(6).flex_wrap()
+        .child(this.ghostBtn(c, "journal-cancel", "取消", "Esc", (_e, cx) => { this.cancelEdit(); cx.notify(); }))
+        .when(!changed, el => el.child(this.ghostBtn(c, "journal-submit", this.busy ? "处理中…" : "确认" + labels[edit.action],
+          labels[edit.action], (_e, cx) => this.confirmEdit(edit, cx), true))));
+  }
+
+  renderJournal(c) {
+    const tab = this.tab;
+    const trace = tab === "trace";
+    const { state, all, rows, index, current } = this.journalRows();
+    const pane = v_flex().id(tab + "-scroll").flex_1().min_h(0).min_w(0).p(14).gap(10).overflow_y_scrollbar();
+    if (this.pendingEdit?.tab === tab) return pane.child(this.renderEdit(c, current));
+
+    const line = (value, color = c.muted) => div().text_size(12).text_color(color).child(displayText(value));
+    const bar = () => h_flex().gap(5).items_center().flex_wrap();
+    const button = (id, label, callback, active = false) =>
+      this.ghostBtn(c, tab + "-" + id, label, label, (_e, cx) => {
+        if (this.journal[tab] !== state || this.tab !== tab || this.pendingEdit) return;
+        callback(cx);
+        cx.notify();
+      }, active);
+    const editButton = (action, label) => button(action, label, () => {
+      if (tab === "memory") state.id = current.id;
+      this.pendingEdit = { action, tab, swarm: this.detail.swarm.swarm_id, record: JSON.stringify(current) };
+      this.journalInput.set_value("");
+      if (action === "correct" || action === "reflect") this.journalInput.focus();
+    });
+    const filter = (key, label) => {
+      const values = new Set(all.map(row => row[key]).filter(value => value != null));
+      if (!values.size && state[key] === null) return;
+      pane.child(bar().child(line(label)).children([null, ...values].map((value, i) =>
+        button(key + "-" + i, value === null ? "全部" : truncateText(displayText(value), 16), () => {
+          Object.assign(state, { [key]: value, id: null, checkpoint: null });
+        }, state[key] === value))));
+    };
+
+    if (trace) {
+      const attempt = this.field("attempt");
+      if (attempt != null) pane.child(line(`当前尝试 · 第 ${attempt} 次`, c.fg));
+      filter("attempt", "尝试");
+    }
+    if (tab === "reflection") {
+      const review = this.field("review");
+      if (review) {
+        const hour = review.hour == null ? "未设置" : String(review.hour).padStart(2, "0") + ":00";
+        pane.child(line(`夜间复盘 · ${review.enabled ? "已启用" : "已关闭"} · ${hour}\n预算 · 已用 ${review.used ?? "—"} / ${review.limit ?? "—"}`, c.fg));
+      } else pane.child(line("暂无夜间复盘配置"));
+      if (review || Array.isArray(this.field("reflections"))) pane.child(bar().child(editButton("reflect", "记录反思")));
+    }
+    filter("kind", "类型");
+    if (trace) {
+      const checkpoints = this.records("checkpoints");
+      if (checkpoints.length) {
+        pane.child(bar().child(line("定位检查点")).children(checkpoints.map(cp =>
+          button("checkpoint-" + cp.id, displayText(`#${cp.id} · 第 ${cp.attempt} 次`), () => {
+            Object.assign(state, { attempt: cp.attempt ?? null, kind: null, id: cp.event_id, checkpoint: cp.id });
+          }, cp.id === state.checkpoint))));
+        const cp = checkpoints.find(item => item.id === state.checkpoint);
+        if (cp) pane.child(v_flex().gap(5).p(10).rounded(8).bg(c.card)
+          .child(line(`检查点 #${cp.id} · ${formatBoardTimestamp(cp.created_at)} · ${cp.sha || "无提交"}`))
+          .child(line(cp.summary, c.fg))
+          .child(line(`仅主控可执行。请向主控提供群 ${this.detail.swarm.swarm_id} 和检查点 #${cp.id}，请求分叉（fork）或恢复（resume）。`, c.amber)));
+      }
+    }
+    if (state.id !== null || rows.length) {
+      pane.child(bar()
+        .child(button("first", trace ? "从头回放" : "首条", () => { state.id = rows[0]?.id ?? null; state.checkpoint = null; }))
+        .child(button("prev", "上一条", cx => this.stepJournal(-1, cx)))
+        .child(line(`${index + 1} / ${rows.length}`))
+        .child(button("next", "下一条", cx => this.stepJournal(1, cx)))
+        .child(button("latest", "跟随最新", () => { state.id = state.checkpoint = null; }, state.id === null))
+        .child(line("↑ ↓ 切换")));
+    }
+    if (!current) return pane.child(line(state.id !== null ? "当前快照未包含该记录" :
+      all.length ? "没有符合筛选条件的记录" : "暂无" + JOURNAL[tab] + "记录"));
+
+    const card = v_flex().p(12).gap(7).rounded(10).border(1).border_color(c.border).bg(c.card);
+    card.child(line([`#${current.id}`, current.kind, current.status, formatBoardTimestamp(current.created_at)].filter(Boolean).join(" · ")));
+    if (trace) {
+      card.child(line([`第 ${current.attempt} 次`, current.actor, this.taskLabel(current.task_id),
+        current.parent_id != null && "父事件 #" + current.parent_id].filter(Boolean).join(" · ")));
+    }
+    if (tab === "memory") {
+      card.child(line(current.title, c.fg))
+        .child(line(`范围 ${current.scope || "—"} · 来源 ${current.author || "—"} · 核验 ${current.verifier || "—"}`));
+    }
+    card.child(div().text_color(c.fg).child(displayText(current.body ?? current.summary)));
+    if (!trace) {
+      const evidence = current.evidence;
+      card.child(line("证据 · " + (typeof evidence === "object" && evidence ? JSON.stringify(evidence) : evidence || "暂无")));
+    }
+    if (tab === "memory" && /^[1-9]\d*$/.test(String(current.id))) {
+      card.child(bar().child(editButton("correct", "纠错")).child(editButton("forget", "忘记"))
+        .when(current.status === "human", el => el.child(editButton("approve", "人工批准"))));
+    }
+    pane.child(card);
+    // Keep only a small window of rows mounted even on long runs.
+    const end = trace ? index + 1 : Math.min(rows.length, Math.max(12, index + 7));
+    return pane.children(rows.slice(Math.max(0, end - 12), end).map(row =>
+      h_flex().id(tab + "-row-" + row.id).gap(8).p(8).rounded(6).cursor_pointer()
+        .bg(row === current ? c.cardRaised : c.card).hover(s => s.bg(c.cardHover))
+        .on_click((_e, cx) => { state.id = row.id; state.checkpoint = null; cx.notify(); })
+        .child(line(`#${row.id}`, c.dim))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(c.fg)
+          .child(displayText([row.kind, row.title || row.summary].filter(Boolean).join(" · "))))));
+  }
+
   renderTabStrip(c, members) {
     const sw = this.detail?.swarm;
     const postCount = sw?.post_count ?? (this.detail?.posts?.length ?? 0);
@@ -1355,11 +1587,7 @@ export default class SwarmPanel extends View {
         .id(`tab-btn-${id}`)
         .flex_none()
         .cursor_pointer()
-        .on_click((_e, cx) => {
-          this.tab = id;
-          this.drawer = null;
-          cx.notify();
-        })
+        .on_click((_e, cx) => this.switchTab(id, cx))
         .child(
           h_flex()
             .h(34)
@@ -1374,7 +1602,7 @@ export default class SwarmPanel extends View {
                 .hover(s => s.text_color(c.fg))
                 .child(label)
             )
-            .when(count !== null, el =>
+            .when(count !== null && this.width >= 480, el =>
               el.child(div().text_size(12.5).text_color(c.dim).child(String(count)))
             )
         )
@@ -1382,8 +1610,9 @@ export default class SwarmPanel extends View {
     };
 
     return h_flex()
-      .px(16)
-      .gap(20)
+      .px(this.width < 480 ? 8 : 16)
+      .gap(this.width < 560 ? 7 : 20)
+      .flex_wrap()
       .flex_none()
       .items_end()
       .bg(c.bg)
@@ -1392,7 +1621,8 @@ export default class SwarmPanel extends View {
       .child(tabItem("overview", "总览", null))
       .child(tabItem("board", "看板", postCount))
       .child(tabItem("members", "成员", activeMembersCount))
-      .child(tabItem("graph", "协作图", null));
+      .child(tabItem("graph", "协作图", null))
+      .children(Object.entries(JOURNAL).map(([id, label]) => tabItem(id, label)));
   }
 
   renderBlockedBanner(c, members) {
@@ -1454,6 +1684,7 @@ export default class SwarmPanel extends View {
       .gap(14)
       .bg(c.bg)
       .overflow_y_scrollbar()
+      .when(Boolean(this.field("budget")), el => el.child(this.renderBudget(c)))
       // 1. GOAL Card
       .child(
         v_flex()
@@ -1793,6 +2024,7 @@ export default class SwarmPanel extends View {
                           x.child(this.stateBadge(c, m.state, false))
                         )
                     )
+                    .when(Boolean(m.specialty || m.budget_paused), el => el.child(this.memberProfile(c, m)))
                     .child(div().truncate().text_size(13).text_color(c.muted).child(displayText(subtitle)))
                 );
             })
@@ -2291,6 +2523,7 @@ export default class SwarmPanel extends View {
       )
       .when(Boolean(m.delivery_error), el => el.child(div().pl(44).text_size(12).text_color(c.amber)
         .child("待处理 · " + displayText(m.delivery_error))))
+      .when(Boolean(m.specialty || m.stage || m.task_id || m.budget_paused), el => el.child(this.memberProfile(c, m)))
       .when(Boolean(m.last_summary), el =>
         el.child(div().pl(44).truncate().text_size(12.2).text_color(c.muted).child(displayText(m.last_summary)))
       )
@@ -2343,6 +2576,7 @@ export default class SwarmPanel extends View {
       .gap(8)
       .bg(c.bg)
       .overflow_y_scrollbar()
+      .when(Boolean(this.field("budget")), el => el.child(this.renderBudget(c)))
       .child(div().text_size(12).text_color(c.muted).child(CONTROL_HINT))
       .when(!members.length, el => el.child(div().child("暂无成员")))
       .when(unknown.length > 0, el => el.child(groupTitle("状态未知", unknown.length)).children(unknown.map(m => this.renderMemberCard(c, m))))
@@ -3443,6 +3677,7 @@ export default class SwarmPanel extends View {
       .when(!fullDrawer && hasSwarm && this.tab === "overview", el => el.child(this.renderOverviewPane(c, members)))
       .when(!fullDrawer && hasSwarm && this.tab === "board", el => el.child(this.renderBoardPane(c, members, posts)))
       .when(!fullDrawer && hasSwarm && this.tab === "members", el => el.child(this.renderMembersPane(c, members)))
-      .when(!fullDrawer && hasSwarm && this.tab === "graph", el => el.child(this.renderGraphPane(c, members)));
+      .when(!fullDrawer && hasSwarm && this.tab === "graph", el => el.child(this.renderGraphPane(c, members)))
+      .when(!fullDrawer && hasSwarm && Boolean(JOURNAL[this.tab]), el => el.child(this.renderJournal(c)));
   }
 }

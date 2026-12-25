@@ -23,7 +23,7 @@ def ensure(test, reason):
         raise GitError(reason)
 
 
-def git(cwd, *argv):
+def git(cwd, *argv, payload=None):
     # Never inherit a different checkout or index from the caller.
     env = {k: v for k, v in os.environ.items()
            if k.upper() not in {"GIT_DIR","GIT_WORK_TREE","GIT_COMMON_DIR","GIT_INDEX_FILE",
@@ -31,7 +31,7 @@ def git(cwd, *argv):
     env.update(GIT_TERMINAL_PROMPT="0", GIT_MERGE_AUTOEDIT="no")
     try:
         out = subprocess.run(["git", "--no-optional-locks", *argv], cwd=cwd,
-                             stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=90,
+                             stdin=subprocess.DEVNULL if payload is None else None, input=payload, capture_output=True, env=env, timeout=90,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise GitError("Git 执行未确认，请检查工作区") from exc
@@ -66,7 +66,7 @@ def baseline(root):
 
 
 def target(storage, sid, name):
-    ensure(re.fullmatch(r"sw-[0-9a-f]{8}",sid) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,23}",name),
+    ensure(re.fullmatch(r"sw-[0-9a-f]{8}(?:-a[1-9][0-9]*)?",sid) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,23}",name),
            "工作区标识无效")
     ensure(not re.fullmatch(r"con|prn|aux|nul|com\d|lpt\d",name), "名称保留")
     return local_path(Path(storage) / sid / name), f"swarm/{sid}/{name}"
@@ -88,7 +88,7 @@ def validate(root, storage, sid, name):
     return str(path)
 
 
-def prepare(root, storage, sid, name, base):
+def prepare(root, storage, sid, name, base, seed=None):
     path, branch = target(storage,sid,name)
     ensure(not path.exists(), "工作区路径已被占用")
     ensure(baseline(root) == commit(base), "原项目基线已改变")
@@ -96,8 +96,24 @@ def prepare(root, storage, sid, name, base):
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise GitError("无法建立工作区目录") from exc
-    git(root,"worktree","add","-b",branch,str(path),base)
+    git(root,"merge-base","--is-ancestor",base,commit(seed or base))
+    git(root,"worktree","add","-b",branch,str(path),seed or base)
     return validate(root,storage,sid,name), branch
+
+
+def fork_seed(root,base,head):
+    """Build a new immutable tree with the baseline knowledge directory, without touching any index."""
+    git(root,"merge-base","--is-ancestor",commit(base),commit(head))
+    before = git(root,"ls-tree","-z",base,"--",".swarm")
+    after = git(root,"ls-tree","-z",head,"--",".swarm")
+    if before==after:
+        return head
+    entries = git(root,"ls-tree","-z",head)
+    ensure("\ufffd" not in entries+before,"文件名无法安全转换")
+    records = [s for s in entries.split("\0") if s and s.split("\t",1)[1]!=".swarm"]
+    content = "".join(s+"\0" for s in records)+before
+    tree = git(root,"mktree","-z",payload=content.encode("utf-8"))
+    return git(root,"commit-tree",tree,"-p",base,"-m","Fork checkpoint without provisional knowledge")
 
 
 def submit(root, storage, sid, name, base):
@@ -105,6 +121,7 @@ def submit(root, storage, sid, name, base):
     clean(path)
     head = git(path,"rev-parse","HEAD")
     git(path,"merge-base","--is-ancestor",commit(base),head)
+    ensure(not git(path,"diff","--name-only",base,head,"--",".swarm"),"知识目录仅由候选集成步骤写入")
     ensure(git(path,"diff","--name-only",base,head,"--"), "缺少有效代码变更")
     return head
 

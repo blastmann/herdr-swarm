@@ -7,16 +7,44 @@ max_verifiers = 1
 max_review_rounds = 2
 allowed_agents = ["codex", "agy"]
 auto_open_board = true
+memory_enabled = true
+native_hooks = false
 
 # "inherit" keeps each CLI's existing permissions. Opt in to "full" only for trusted projects.
 # Full access disables the CLI sandbox and routine approvals for new and revived members.
 cli_permissions = "inherit"
+
+# Pi members use their own per-Swarm logical model request budget.
+# To enable Pi, also add "pi" to allowed_agents above.
+[swarm.pi]
+enabled = false
+max_requests_per_swarm = 24
+# Omit both keys to use the local Pi default.
+# provider = "your-provider"
+# model = "your-model"
+
+# Opt in, then use the "review start" command once in Herdr.
+[swarm.review]
+enabled = false
+hour = 22
+max_per_day = 3
+
+# [roles.backend]
+# extends = "developer"
+# description = "维护接口实现和回归用例"
+# stages = ["implementation", "rework"]
+# agents = ["codex", "agy", "pi"]
+# tools = ["read", "search", "edit", "write", "shell"]
+# deliverables = ["commit", "test-report"]
 
 # Paths are relative to the directory containing config.toml.
 # Use forward slashes on all platforms. Only register a trusted, local Git root for code.
 # [workspaces.demo]
 # path = '../demo'
 # access = "worktree"
+# Optional mandatory checks. No shell interpolation. Use trusted executables only.
+# [workspaces.demo.checks]
+# tests = ["python", "-m", "unittest", "discover"]
 
 # [workspaces.notes]
 # path = '~/Documents/notes'

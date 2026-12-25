@@ -1,19 +1,21 @@
 {
   "name": "herdr-swarm",
-  "version": "0.3.0",
+  "version": "0.4.4",
   "type": "module",
-  "description": "Interactive Codex and agy teams on a native Herdr board for Windows, macOS and Linux",
+  "description": "Interactive Codex, agy and Pi teams on a native Herdr board for Windows, macOS and Linux",
   "license": "MIT",
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
     "test:python": "node scripts/test-python.mjs",
+    "test:pi": "node tests/test_pi.mjs",
     "test:mod": "node tests/test_mod.mjs",
     "test": "npm run test:python && npm run test:mod"
   },
   "files": [
     "mods/swarm/*.py",
+    "mods/swarm/*.mjs",
     "mods/swarm/*.svg",
     "mods/swarm/mod.json",
     "mods/swarm/main.js",
@@ -21,6 +23,7 @@
     "scripts/install.py",
     "config.example.toml",
     "RECIPE.md",
+    "LEARNING.md",
     "README.md",
     "LICENSE"
   ],

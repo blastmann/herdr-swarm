@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import journal
 import os
 from pathlib import Path
 import re
@@ -170,6 +171,7 @@ def connect_db(read=False):
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA_SQL)
+            journal.migrate(conn, path)
         yield conn
         if not read:
             changed = conn.total_changes
@@ -330,6 +332,7 @@ def insert_post(
         """,
         (next_seq, now, summarize_line(text), swarm_id, sender),
     )
+    journal.event(conn,swarm_id,kind,sender,text)
     conn.executemany("INSERT INTO deliveries(swarm_id,seq,recipient,changed) VALUES(?,?,?,?)",
                      [(swarm_id, next_seq, name, now) for name in mentions])
     return {
@@ -357,7 +360,7 @@ def build_threads_and_tasks(
         (swarm_id,),
     ).fetchall()
     task_rows = conn.execute(
-        "SELECT * FROM tasks WHERE swarm_id = ? ORDER BY sort_order ASC, updated_at ASC",
+        "SELECT * FROM tasks WHERE swarm_id = ? AND status!='archived' ORDER BY sort_order ASC, updated_at ASC",
         (swarm_id,),
     ).fetchall()
 
@@ -557,7 +560,7 @@ def serialize_swarm_detail(
 ) -> dict[str, Any]:
     swarm_id = swarm["swarm_id"]
     member_rows = conn.execute(
-        "SELECT * FROM members WHERE swarm_id = ? ORDER BY CASE WHEN role = 'coordinator' THEN 0 ELSE 1 END, created_at ASC",
+        "SELECT * FROM members WHERE swarm_id = ? AND lifecycle!='killed' ORDER BY CASE WHEN role = 'coordinator' THEN 0 ELSE 1 END, created_at ASC",
         (swarm_id,),
     ).fetchall()
     post_rows = conn.execute(
@@ -577,7 +580,10 @@ def serialize_swarm_detail(
         unread = conn.execute("SELECT count(*) FROM deliveries WHERE swarm_id=? AND recipient=? AND state!='acked'",
                               (swarm_id, m["name"])).fetchone()[0]
         summary = m["last_summary"] or summarize_line(m["brief"])
+        seat = journal.assignment(conn, swarm_id, m["name"])
         members_out.append({
+            "specialty":seat.get("specialty",m["role"]), "stage":seat.get("stage",""),
+            "budget_paused":bool(seat.get("paused")), "task_id":seat.get("task_id",""),
             "name": m["name"],
             "role": m["role"],
             "agent_key": m["agent_key"],

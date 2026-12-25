@@ -55,7 +55,7 @@ def app(t):
 
 
 def check_controller(reg, t):
-    require(not t.get("parent") and app(t) in reg.agents, "仅允许已注册的主控 CLI 根终端")
+    require(not t.get("parent") and app(t) in ("codex", "agy") and app(t) in reg.agents, "仅允许已注册的主控 CLI 根终端")
     cwd = (t.get("foreground") or {}).get("cwd") or t["cwd"]
     require(same_location(cwd, reg.hub), "需从已绑定的入口目录启动主控")
 
@@ -110,9 +110,10 @@ def program(agent, permissions="inherit"):
 
 def launch(parent, sid, member, cwd, argv):
     require(key(hc("get", parent["address"])) == key(parent), "主控已经改变")
+    suffix = "dispatcher-v4" if member=="dispatcher" else member
     result = run([HC, "run", "--json", "--bg", "--no-notify", "--parent", parent["address"],
-                  "--cwd", str(cwd), "--name", f"{sid}-{member}"[:32],
-                  "--label", f"hm.swarm={sid}", "--label", f"hm.member={member}", "--", *argv], 40)
+                  "--cwd", str(cwd), "--name", f"{sid}-{suffix}"[:32],
+                  "--label","hm.protocol=4","--label", f"hm.swarm={sid}", "--label", f"hm.member={member}", "--", *argv], 40)
     require(result.get("address"), "终端创建状态未知，请检查原任务")
     t = hc("get", result["address"])
     require(t["state"] == "live" and t.get("parent") == parent["address"]

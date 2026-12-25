@@ -90,6 +90,7 @@ class Workspace:
     root: Path
     access: str
     fingerprint: str
+    identity: str = ''
 
 
 class Registry:
@@ -107,7 +108,9 @@ class Registry:
         require(isinstance(self.projects, dict) and isinstance(opts, dict), "工作区配置格式错误")
         self.agents = opts.get("allowed_agents", ["codex", "agy"])
         require(isinstance(self.agents, list) and self.agents and all(
-            a in ("codex", "agy") for a in self.agents), "仅支持 codex、agy")
+            a in ("codex", "agy", "pi") for a in self.agents), "仅支持 codex、agy、pi")
+        from roles import options
+        options(self, cfg, opts)
         self.open_board = opts.get("auto_open_board", True)
         require(type(self.open_board) is bool, "看板开关必须为布尔值")
         self.cli_permissions = opts.get("cli_permissions", "inherit")
@@ -118,7 +121,10 @@ class Registry:
             setattr(self, key, value)
         # This launch preference is read for each new process. It must not
         # invalidate existing groups or silently change a running CLI.
-        self.policy = json.dumps({k:v for k,v in opts.items() if k != "cli_permissions"}, sort_keys=True)
+        policy = {k:v for k,v in opts.items() if k not in {"cli_permissions","pi","review","memory_enabled","native_hooks"}}
+        if "allowed_agents" in policy:
+            policy["allowed_agents"] = [a for a in policy["allowed_agents"] if a != "pi"]
+        self.policy = json.dumps(policy, sort_keys=True)
         for name, item in self.projects.items():
             require(re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", name) and isinstance(item, dict)
                     and item.get("access") in ("read", "worktree")
@@ -146,8 +152,11 @@ class Registry:
         info = root.stat()
         signature = digest(json.dumps([name, os.path.normcase(str(root)), info.st_dev, info.st_ino,
                                        item["access"], self.policy, str(self.hub)]))
+        if "checks" in item:
+            signature = digest(signature + json.dumps(item["checks"],sort_keys=True))
         require(expected is None or expected == signature, "工作区授权已变化，暂停派发", "registry_changed")
-        return Workspace(name, root, item["access"], signature)
+        identity = digest(json.dumps([name, os.path.normcase(str(root)), info.st_dev, info.st_ino, str(self.hub)]))
+        return Workspace(name, root, item["access"], signature, identity)
 
     def audit(self, sid, name, state):
         destination = local_path(self.hub / ".homeManager" / "dispatch")

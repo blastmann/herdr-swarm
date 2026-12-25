@@ -427,6 +427,158 @@ await spawned.at(-1)(liveCx);
 draw(manual);
 assert(!find("drawer-diff"));
 assert.doesNotMatch(labels(), /private/);
+// 0.4 journal pages run entirely against the fake host.
+const [journal, loadJournal] = start();
+mockResponse = snapshot("A");
+await loadJournal(liveCx);
+journal.width = 300;
+const click = id => {
+  assert(find(id)?.click, "missing control " + id);
+  find(id).click({}, liveCx);
+  draw(journal);
+};
+const key = key => {
+  journal.handleKey({ key }, { ...liveCx, stop_propagation() {} });
+  draw(journal);
+};
+draw(journal);
+for (const tab of ["trace", "memory", "reflection"]) {
+  click("tab-btn-" + tab);
+  assert.match(labels(), /暂无.*记录/);
+  assert(!find("reflection-reflect"));
+}
+
+const updated = JSON.parse(snapshot("A").stdout).data;
+Object.assign(updated.active.members[1], {
+  specialty: "接口工程师", stage: "集成", task_id: "api-17", budget_paused: true,
+});
+Object.assign(updated.active.swarm, {
+  attempt: 2, budget: { used: 3, limit: 4 },
+  events: [
+    { id: 11, attempt: 1, kind: "task", actor: "worker", summary: "首次构建", created_at: nowSec },
+    { id: 14, attempt: 2, kind: "task", actor: "worker", summary: "再次构建", task_id: "api-17", parent_id: 11 },
+    { id: 19, attempt: 2, kind: "test", actor: "verifier", summary: "验证成功" },
+  ],
+  checkpoints: [
+    { id: 7, attempt: 1, event_id: 11, summary: "编译前", sha: "abcde" },
+    { id: 8, attempt: 1, event_id: 10, summary: "旧快照" },
+  ],
+  memories: [
+    { id: 3, kind: "fact", scope: "team", status: "verified", title: "规范", body: "原文" },
+    { id: 9, kind: "permission", scope: "project", status: "human", title: "授权",
+      body: "核对范围", evidence: [{ event: 14 }, "/repo/private"], author: "worker", verifier: "reviewer" },
+  ],
+  reflections: [{ id: 1, kind: "night", status: "done", summary: "复盘结论", evidence: "构建日志" }],
+  review: { enabled: true, hour: 0, used: 0, limit: 2 },
+});
+async function reloadJournal() {
+  mockResponse = response(updated);
+  journal.refresh(liveCx);
+  await spawned.at(-1)(liveCx);
+  draw(journal);
+}
+await reloadJournal();
+for (const page of ["1", "3"]) {
+  key(page);
+  assert.match(labels(), /Pi 配额 · 已用 3 \/ 4/);
+  assert.match(labels(), /接口工程师 · 集成 · 任务 api-17 · Pi 配额暂停/);
+}
+const beforeJournal = executions.length;
+key("5");
+click("trace-attempt-2");
+click("trace-kind-1");
+assert(find("trace-row-14") && !find("trace-row-11") && !find("trace-row-19"));
+assert.match(labels(), /父事件 #11/);
+click("trace-checkpoint-7");
+assert.match(labels(), /abcde[\s\S]*仅主控[\s\S]*fork[\s\S]*resume/);
+assert.equal(journal.journalRows().current.id, 11);
+click("trace-checkpoint-8");
+assert.match(labels(), /当前快照未包含/);
+click("trace-attempt-0");
+click("trace-first");
+assert(find("trace-row-11") && !find("trace-row-14"), "replay hides later events");
+key("down");
+assert.equal(journal.journalRows().current.id, 14);
+assert(find("trace-row-14") && !find("trace-row-19"));
+key("k");
+assert.equal(journal.journalRows().current.id, 11);
+click("trace-latest");
+assert.equal(journal.journalRows().current.id, 19);
+await assert.rejects(journal.command(["fork"]), /操作不可用/);
+await assert.rejects(journal.command(["resume"]), /操作不可用/);
+await assert.rejects(journal.command(["memory", "other"]), /操作不可用/);
+key("6");
+assert.match(labels(), /来源 worker · 核验 reviewer[\s\S]*event.*14/);
+assert.doesNotMatch(labels(), /private/);
+click("memory-approve");
+click("journal-cancel");
+click("memory-row-3");
+assert(!find("memory-approve"));
+click("memory-forget");
+key("escape");
+assert(!find("journal-submit"));
+assert.equal(executions.length, beforeJournal);
+click("memory-row-9");
+click("memory-approve");
+const staleConfirm = find("journal-submit").click;
+updated.active.swarm.memories[1].status = "verified";
+await reloadJournal();
+assert(!find("journal-submit"));
+const beforeStale = spawned.length;
+staleConfirm({}, liveCx);
+assert.equal(spawned.length, beforeStale);
+updated.active.swarm.memories[1].status = "human";
+await reloadJournal();
+async function confirmJournal(id, expected, text = "") {
+  const before = spawned.length;
+  click(id);
+  assert.equal(spawned.length, before);
+  if (text) {
+    click("journal-submit");
+    assert.equal(spawned.length, before, "empty edits cannot be sent");
+    journal.journalInput.set_value(text);
+  }
+  click("journal-submit");
+  assert.equal(spawned.length, before + 1);
+  await spawned.at(-1)(liveCx);
+  assert.deepEqual(lastArgs(), expected);
+  await spawned.at(-1)(liveCx);
+  assert.deepEqual(lastArgs(), ["snapshot", "--swarm", "A"]);
+  draw(journal);
+  assert(!find("journal-submit"));
+}
+await confirmJournal("memory-approve", ["memory", "approve", "--swarm", "A", "--id", "9"]);
+const literal = '修订 "正文" ; $(echo test) & |';
+await confirmJournal("memory-correct", ["memory", "correct", "--swarm", "A", "--id", "9", "--body", literal], literal);
+await confirmJournal("memory-forget", ["memory", "forget", "--swarm", "A", "--id", "9"]);
+assert.equal(journal.journal.memory.id, null);
+click("memory-row-3");
+updated.active.swarm.memories = Array.from({ length: 20 }, (_, i) => ({
+  id: i + 100, kind: "fact", title: "记录 " + i, status: "verified",
+}));
+await reloadJournal();
+assert.match(labels(), /当前快照未包含/);
+click("memory-latest");
+assert(find("memory-row-119") && !find("memory-row-100"));
+click("memory-first");
+assert(find("memory-row-100") && !find("memory-row-119"));
+click("memory-correct");
+journal.journalInput.set_value("待验");
+await reloadJournal();
+assert.equal(journal.journalInput.value(), "待验");
+click("journal-cancel");
+key("7");
+assert.match(labels(), /夜间复盘 · 已启用 · 00:00[\s\S]*已用 0 \/ 2[\s\S]*复盘结论[\s\S]*构建日志/);
+await confirmJournal("reflection-reflect", ["reflect", "--swarm", "A", "--summary", literal], literal);
+await confirmJournal("reflection-reflect", ["reflect", "--swarm", "A", "--summary=--help"], "--help");
+click("reflection-reflect");
+journal.journalInput.set_value("仅限 A");
+journal.selectSwarm("B", liveCx);
+assert.equal(journal.journalInput.value(), "");
+assert.equal(journal.pendingEdit, null);
+mockResponse = snapshot("B");
+await spawned.at(-1)(liveCx);
+
 const watches = [];
 sandbox.watchFolder = path => {
   watches.push(path);
