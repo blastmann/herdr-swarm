@@ -7,7 +7,7 @@ const sourcePath = fileURLToPath(new URL("../mods/swarm/main.js", import.meta.ur
 const source = readFileSync(sourcePath, "utf8");
 const transformed =
   source
-    .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\n/gm, "")
+    .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\r?\n/gm, "")
     .replace("export default class SwarmPanel", "class SwarmPanel") + "\nSwarmPanel;";
 
 let elements = [];
@@ -21,6 +21,7 @@ function element(tag = "div") {
       if (prop === "child") return child => { if (child != null) target.children.push(child); return proxy; };
       if (prop === "children") return list => { if (Array.isArray(list)) target.children.push(...list.filter(x => x != null)); return proxy; };
       if (prop === "id") return id => { target.id = id; return proxy; };
+      if (prop === "on_click") return fn => { target.click = fn; return proxy; };
       if (prop === "range_style") return fn => { fn(element("range")); return proxy; };
       return () => proxy;
     },
@@ -74,6 +75,9 @@ function makeSliderState(opts = {}) {
 
 let inCheck = true;
 const executions = [];
+const actions = [];
+const labels = () => elements.flatMap(e => e.children.filter(x => typeof x === "string")).join("\n");
+const find = id => elements.find(e => e.id === id);
 let mockTerminals = [];
 let mockPanes = [];
 let mockResponse = {
@@ -109,7 +113,7 @@ const sandbox = {
   Input: { new: () => element("Input") },
   TextareaState: { new: makeInputState },
   Textarea: { new: () => element("Textarea") },
-  TextView: { markdown: () => element("TextView"), html: () => element("TextView") },
+  TextView: { markdown: (_id, body) => element("TextView").child(body) },
   ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
   SliderState: { new: makeSliderState },
   Slider: { new: () => element("Slider") },
@@ -129,9 +133,10 @@ const sandbox = {
   },
   home: () => "/Users/test",
   appHome: () => "/Users/test/.config/herdr-app",
-  run() {},
+  readTextFile: async () => null,
+  run(command, args) { actions.push([command, args]); },
   layout: () => rootLayout,
-  herdrWindow: () => ({ visible: true }),
+  herdrWindow: () => ({ visible: true, platform: "windows" }),
   props: () => ({}),
   closeOverlay() {},
   nextCommand: () => new Promise(() => {}),
@@ -158,7 +163,8 @@ view.init({}, checkCx);
 assert.equal(executions.length, 0, "herdr-app check must have zero side effects");
 elements = [];
 assert.doesNotThrow(() => view.render());
-assert(elements.some(e => e.id === "empty-create-swarm"), "empty state CTA rendered");
+assert(find("empty-swarm") && !find("empty-create-swarm"));
+assert.match(labels(), /homeManager 主控 Skill/);
 
 // 2. Render active heterogeneous swarm across Overview, Board, Members, Graph (Hive + Mentions + Replay) & Drawers
 mockTerminals = [
@@ -170,6 +176,10 @@ const nowSec = Math.floor(Date.now() / 1000);
 view.detail = {
   swarm: {
     swarm_id: "sw-demo1234",
+    workspace_id: "demo-project",
+    candidate_sha: "abc123456789def",
+    review_status: "review",
+    reason: "需要确认",
     space_id: "sp-1",
     title: "ChemGrid Enterprise Refactor",
     goal: "Implement heterogeneous architecture.\nRun E2E scenarios, package deliverables, and pass verification gate.",
@@ -213,6 +223,7 @@ assert(elements.some(e => e.id === "overview-tasks-toggle"), "Overview tasks acc
 assert(elements.some(e => e.id === "overview-thread-e2e-slice"), "Overview thread card rendered");
 assert(elements.some(e => e.id === "team-card-coordinator"), "Overview Coordinator Queen Bee card rendered");
 assert(elements.some(e => e.id === "jump-blocked-verifier"), "live blocked status triggers approval banner");
+assert.match(labels(), /demo-project[\s\S]*abc123456789[\s\S]*验证中[\s\S]*需要确认/);
 
 // Board tab + search filtering
 view.tab = "board";
@@ -254,14 +265,14 @@ assert(elements.some(e => e.id === "edge-coordinator-api-worker"), "Replay #1 sh
 assert(!elements.some(e => e.id === "edge-api-worker-verifier"), "Replay #1 hides future edge 2");
 assert(paintedPaths.length >= 2, "Mentions vector edge + arrowhead painted");
 
-// Drawers: new-swarm, add-member, steer, switch, diff, docs
-for (const dr of ["new-swarm", "add-member", "steer", "switch", "diff", "docs"]) {
+// Only read-only drawers remain.
+for (const dr of ["diff", "docs"]) {
   view.drawer = dr;
-  view.switchTarget = "api-worker";
   view.diffSnapshot = { name: "api-worker", cwd: "/wt", branch: "swarm/demo/api-worker", status: "M src/a.ts", diff: "+ok" };
   elements = [];
   assert.doesNotThrow(() => view.render(), `drawer ${dr} must render cleanly`);
   assert(elements.some(e => e.id === `drawer-${dr}`), `drawer-${dr} rendered`);
+  assert(!find("btn-append-doc"));
 }
 view.drawer = null;
 view.replaySeq = null;
@@ -291,4 +302,157 @@ const beforeOverlay = spawned.length;
 timers[1](liveCx);
 assert.equal(spawned.length, beforeOverlay + 1, "visible overlay refreshes on timer");
 
-console.log("GPUI Swarm mod tests passed: zero-side-effect check, Overview/Board/Members/Hive+Mentions+Replay, PathBuilder vector painting, Docs/Switch/Diff drawers, and poll gating.");
+sandbox.herdrWindow = () => ({ visible: false, platform: "windows" });
+visibleOverlay.busy = false;
+timers[1](liveCx);
+assert.equal(spawned.length, beforeOverlay + 1);
+sandbox.herdrWindow = () => ({ visible: true, platform: "windows" });
+
+// Run only explicitly queued requests. Watch and command loops never touch a real host.
+const response = data => ({ code: 0, stdout: JSON.stringify({ ok: true, data }) });
+const summaries = ["A", "B"].map(id => ({ swarm_id: id, workspace_id: "project-" + id, title: "测试群" }));
+function snapshot(id) {
+  const active = structuredClone(view.detail);
+  Object.assign(active.swarm, summaries.find(s => s.swarm_id === id));
+  Object.assign(active.members[0], { state: "blocked", delivery_error: "待授权或启动未就绪" });
+  return response({ active, swarms: summaries, workspaces: [{ id: "project-A", access: "read" }] });
+}
+const start = (options = {}) => {
+  const panel = new SwarmPanel();
+  const index = spawned.length;
+  panel.init({ overlay: "test", ...options }, liveCx);
+  return [panel, spawned[index]];
+};
+const lastArgs = () => Array.from(executions.at(-1).args).slice(4);
+const draw = panel => { elements = []; panel.render(); };
+sandbox.props = () => ({ swarm: "B" });
+const [bound, loadBound] = start({ swarm: "A", python: "ignored" });
+mockResponse = snapshot("B");
+await loadBound(liveCx);
+assert.equal(executions.at(-1).command, "python3.exe");
+assert.deepEqual(Array.from(executions.at(-1).args), [
+  "-X", "utf8", "-B", sandbox.appHome() + "/mods/swarm/swarm.py", "snapshot", "--swarm", "B",
+]);
+bound.selectSwarm("A", liveCx);
+assert.equal(bound.selectedSwarmId, "B");
+draw(bound);
+assert(!find("swarm-switcher"));
+assert.match(labels(), /启动待授权/);
+assert.equal(actions.length, 0);
+find("jump-blocked-coordinator").click({}, liveCx);
+assert.equal(actions.length, 1);
+assert.equal(actions[0][0], "terminal.peek");
+assert.equal(actions[0][1].terminal, "t10");
+bound.detail.members[0].delivery_error = "运行中待确认，请人工核对命令与范围";
+bound.detail.swarm.launch_permissions = "full";
+bound.detail.members[1].argv = ["--dangerously-skip-permissions"];
+draw(bound);
+assert.match(labels(), /运行中待确认/);
+assert.match(labels(), /新成员 · 完全访问，免工具审批/);
+assert.doesNotMatch(labels(), /启动待授权/);
+assert.equal(actions.length, 1);
+mockTerminals[1].status = "unrecognized";
+bound.tab = "members";
+bound.hoveredMember = "api-worker";
+draw(bound);
+assert.match(labels(), /状态未知/);
+assert.match(labels(), /完全访问/);
+assert.doesNotMatch(labels(), /t10|t11|t12|\/repo/);
+assert(find("act-diff-api-worker") && find("act-keep-api-worker") && find("act-at-api-worker"));
+assert(!elements.some(e => /^(act-(steer|kill|revive|switch)|quick-add|quick-complete|hdr-new|hdr-add)/.test(e.id)));
+mockResponse = snapshot("A");
+bound.refresh(liveCx);
+await spawned.at(-1)(liveCx);
+assert.equal(bound.detail, null, "a mismatched response must not replace a bound swarm");
+
+sandbox.props = () => ({});
+sandbox.herdrWindow = () => ({ visible: true, platform: "linux" });
+const [manual, loadManual] = start();
+await loadManual(liveCx);
+assert.equal(executions.at(-1).command, "python3");
+assert.deepEqual(lastArgs(), ["snapshot"]);
+draw(manual);
+assert(find("sw-pill-B"));
+manual.refresh(liveCx);
+let resolveOld;
+mockResponse = new Promise(resolve => { resolveOld = resolve; });
+const oldRequest = spawned.at(-1)(liveCx);
+manual.postInput.set_value("仅限 A");
+find("sw-pill-B").click({}, liveCx);
+assert.equal(manual.detail, null);
+assert.equal(manual.postInput.value(), "");
+mockResponse = snapshot("B");
+await spawned.at(-1)(liveCx);
+resolveOld(snapshot("A"));
+await oldRequest;
+assert.equal(manual.detail.swarm.swarm_id, "B");
+assert.deepEqual(lastArgs(), ["snapshot", "--swarm", "B"]);
+
+const count = spawned.length;
+manual.setSwarmStatus("completed", liveCx);
+assert.equal(spawned.length, count);
+for (const status of ["paused", "active"]) {
+  manual.setSwarmStatus(status, liveCx);
+  await spawned.at(-1)(liveCx);
+  assert.deepEqual(lastArgs(), ["set", "--swarm", "B", "--status", status]);
+  await spawned.at(-1)(liveCx);
+}
+manual.postInput.set_value("@all 公开干预");
+manual.submitBoardPost(liveCx);
+await spawned.at(-1)(liveCx);
+assert.deepEqual(lastArgs(), ["post", "--swarm", "B", "--from", "user", "--body", "@all 公开干预"]);
+await spawned.at(-1)(liveCx);
+manual.memberAction("diff", manual.enrichedMembers()[1], liveCx);
+mockResponse = new Promise(resolve => { resolveOld = resolve; });
+const oldDiff = spawned.at(-1)(liveCx);
+assert.deepEqual(lastArgs(), ["diff", "--swarm", "B", "--member", "api-worker"]);
+manual.selectSwarm("A", liveCx);
+resolveOld(response({ diff: "+old" }));
+await oldDiff;
+assert.equal(manual.drawer, null);
+assert.equal(manual.busy, true);
+mockResponse = snapshot("A");
+await spawned.at(-1)(liveCx);
+assert.equal(manual.detail.swarm.swarm_id, "A");
+manual.memberAction("diff", manual.enrichedMembers()[1], liveCx);
+mockResponse = response({ cwd: "/repo/private", status: "M file", diff: "+visible\n+C:\\Users\\private\\file" });
+await spawned.at(-1)(liveCx);
+draw(manual);
+assert(find("drawer-diff"));
+assert.match(labels(), /visible/);
+assert.doesNotMatch(labels(), /private/);
+mockResponse = { code: 1, stdout: "", stderr: "private" };
+manual.refresh(liveCx);
+await spawned.at(-1)(liveCx);
+draw(manual);
+assert(!find("drawer-diff"));
+assert.doesNotMatch(labels(), /private/);
+const watches = [];
+sandbox.watchFolder = path => {
+  watches.push(path);
+  return Promise.resolve(watches.length === 1 ? ["pulse.json"] : []);
+};
+const beforeWatch = spawned.length;
+await spawned[0](liveCx);
+assert.equal(watches[0], sandbox.home() + "/.config/herdr-swarm/events");
+assert.equal(spawned.length, beforeWatch, "hidden event watch cannot refresh");
+assert(!executions.some(e => e.args.some(a => ["--dispatch", "--cwd", "--space"].includes(a))));
+for (const [platform, python, state_dir] of [
+  ["macos", "/opt/test path/bin/python3.12", "/private/tmp/测试 state"],
+  ["linux", "/opt/测试/bin/python", "/tmp/team state"],
+  ["windows", "D:\\Python test\\python.exe", "D:\\测试 data"],
+]) {
+  sandbox.herdrWindow = () => ({visible:true,platform});
+  sandbox.readTextFile = async path => {
+    assert.equal(path, sandbox.appHome() + "/mods/swarm/hub.json");
+    return JSON.stringify({python, state_dir});
+  };
+  const panel = new SwarmPanel();
+  mockResponse = snapshot("A");
+  await panel.command(["snapshot"]);
+  assert.equal(executions.at(-1).command, python);
+  assert.equal((await panel.installation()).events, state_dir + "/events");
+}
+sandbox.readTextFile = async () => JSON.stringify({python:"relative.exe"});
+await assert.rejects(new SwarmPanel().command(["snapshot"]), /Python/);
+console.log("GPUI Swarm VM tests passed");

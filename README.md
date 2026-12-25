@@ -1,124 +1,112 @@
-# Herdr Swarm（异构多 Agent 蜂群协作插件）
+# Herdr Swarm
 
-[![herdr-mod](https://img.shields.io/badge/herdr-mod-plugin-brightgreen)](https://github.com/topics/herdr-mod)
-[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Cross-platform tests](https://github.com/blastmann/herdr-swarm/actions/workflows/compatibility.yml/badge.svg)](https://github.com/blastmann/herdr-swarm/actions/workflows/compatibility.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-在 **Herdr** 中复刻并扩展 **Google Antigravity `/swarm`** 的多智能体蜂群协作体验——不仅拥有原生的 **Overview（目标 / 任务 / 线程总览） / Board（公共看板） / Members（蜂群名册） / Graph（Hive 蜂巢与 @mention 拓扑回放）** 面板，更打破了单一厂商限制，支持在同一蜂群中自由混编 **Claude Code (`claude`)、Codex (`codex`)、Pi (`pi`)、Antigravity (`agy`)、Cursor (`agent`)、oh-my-pi (`omp`)、Grok (`grok`)** 等异构终端 Agent。
+在 Windows、macOS 和 Linux 上，用当前 Herdr 终端中的 Codex 或 Antigravity CLI（agy）组队。主控把任务交给最多两名执行者和一名独立验证者。大家共用一个消息板，在自己的 Herdr 终端里工作。
 
-所有成员作为真实的 `herdr-core` (`hc`) 持久交互终端运行：
-- **公共 `@mention` 看板驱动**：所有任务简报（Brief）、跨成员提问、Diff 摘要与测试报告统一发布在单调递增（`#1, #2, ...`）的公共看板上。
-- **空闲零 Token 休眠、提及自动唤醒**：成员完成当前轮次后自动进入 `Standing by (Waiting)` 休眠态，零消耗等待；一旦看板出现 `@member`、`@group`（如 `@fix` 匹配 `fix-1..N`）或 `@all` 提及，后台调度器会在目标终端空闲时通过 `hc send` 自动投递未读看板贴并唤醒它。
-- **双模式工作区隔离**：按成员角色支持 `inherit`（共享仓库目录）与 `worktree`（复用 Herdr 原生 `~/.herdr/worktrees/<repo>/swarm-...` 独立 Git 分支副本），并行改代码互不踩踏。
-- **Herdr 原生自适应 GPUI 面板**（`Overview | Board | Members | Graph` 四页签，可停靠右侧边栏、弹出独立窗口或作为标签页打开）：
-  - `Overview` 汇总目标、任务、线程与团队；`Board` 是可搜索的看板与发帖框；`Members` 管理异构引擎、worktree handoff 与引擎热切换；`Graph` 提供 Hive 蜂巢、Mentions 拓扑与时间线回放。
-  - 支持 `j/k`、`f`、`p`、`o`、`1`-`4` 键盘导航。
-  - 一键 `Peek` 悬浮预览任意成员实时终端、一键转为独立 Tab、查看成员 Git `Diff`、或发送一对一私聊干预（`Steer`）。
+本项目是 [shentry/herdr-swarm](https://github.com/shentry/herdr-swarm/tree/743b4d004275737c536389d9c80d315cb6d23206) 的独立 fork。保留原生 GPUI 看板、图标、Python 与 SQLite，增加本地工作区注册、会话绑定、独立工作树、候选集成和按版本验收。保留上游 MIT 许可证。
 
----
+## 在三种系统上安装
 
-## 快速安装
+需要 [Herdr App 与 Core](https://herdr.dev/download/)、Python 3.11+、Git 2.31+，以及至少一个已登录且可从 Herdr 终端启动的交互式 CLI。Codex 需支持 `--no-daemon`。Python 后端只用标准库。Node.js 20+ 用于看板测试，使用 npm 安装的 Codex 还需要相应的 Node 运行环境。
 
-先预览将要安装的文件（默认只读不写入）：
+选一个本地目录作为主控入口。下文称它为 `homeManager`，也可以用其他名字。示例假定当前目录包含项目，入口和本仓库位于同一层。安装不会修改原布局、快捷键、现有 CLI 权限或计划任务。
 
-```sh
-python3 scripts/install.py --dry-run --integrate-herdr-ui
+### Windows · PowerShell 7
+
+先检查环境和目录，再创建本地配置。已有的配置会保留。系统只有 `py` 时，以下 `python` 可换成 `py -3`。
+
+```powershell
+python --version
+git --version
+hc --version
+Test-Path -LiteralPath ./homeManager/config.toml
 ```
 
-确认无误后执行安装（包含 Herdr Mod、通用 `herdr-swarm` Skill、Pi `/swarm` 扩展、Claude `/herdr-swarm` 命令，以及个人克隆布局顶栏的 `Swarm` 按钮与快捷键）：
-
-```sh
-python3 scripts/install.py --apply --integrate-herdr-ui
+```powershell
+git clone https://github.com/blastmann/herdr-swarm.git
+Set-Location -LiteralPath ./herdr-swarm
+if (!(Test-Path -LiteralPath ../homeManager)) { New-Item -ItemType Directory -Path ../homeManager }
+if (!(Test-Path -LiteralPath ../homeManager/config.toml)) {
+    Copy-Item -LiteralPath config.example.toml -Destination ../homeManager/config.toml
+}
+python -X utf8 -B scripts/install.py --hub ../homeManager --dry-run
 ```
 
-若后续更新代码后需要覆盖已安装的蜂群文件（会自动将旧文件以 `0600` 权限备份至 `~/.config/herdr-swarm/backups/`）：
+核对预览后安装并验证。
 
-```sh
-python3 scripts/install.py --apply --replace --integrate-herdr-ui
+```powershell
+python -X utf8 -B scripts/install.py --hub ../homeManager --apply
+$ha = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME '.config/herdr-app' }
+herdr-app check (Join-Path $ha 'mods/swarm')
+python -X utf8 -B (Join-Path $ha 'mods/swarm/swarm.py') workspaces
 ```
 
----
-
-## 打开蜂群面板的三种方式
-
-1. **顶栏右侧 `Swarm` 按钮 / 快捷键 `Cmd+Alt+S`**：在当前工作空间右侧面板栈展开或收起 Swarm 侧边栏（与 `Files`、`Changes`、`Bridge` 并列，按 Space 记忆状态）。
-2. **快捷键 `Cmd+Shift+S` 或命令面板 `Swarm: Open Multi-Agent Board`**：呼出 `780×780` 独立大看板窗口（也可以执行 `herdr-app do mod.open --name swarm`）。
-3. **独立标签页**：执行 `herdr-app do tab.new --name Swarm --mod swarm`，将其作为标准 Tab 打开并支持与终端左右分屏。
-
----
-
-## 两种发起与编排方式
-
-### 方式一：在任意终端 Agent 中用命令发起（Agent 驱动 Coordinator）
-
-- **Pi**：直接输入 `/swarm <任务描述>`（由 `extensions/herdr-swarm.ts` 提供），当前 Pi 会话自动注册为 `@coordinator` 并打开右侧 Swarm 面板。
-- **Claude Code**：输入 `/herdr-swarm <任务描述>`（由 `~/.claude/commands/herdr-swarm.md` 提供）。
-- **Antigravity (`agy`)**：输入 `/herdr-swarm <任务描述>`（已全局安装至 `~/.gemini/config/skills/herdr-swarm/`，避免与 AGY 内置同构 `/swarm` 冲突）或直接描述使用 `herdr-swarm`。
-- **Codex / 其他支持 `~/.agents/skills` 的客户端**：直接告诉它「使用 `herdr-swarm` 组建异构蜂群完成……」。
-
-### 方式二：在 Herdr Swarm 面板中可视化编排（UI 驱动）
-
-1. 点击面板右上角 **`+ 蜂群`**，输入标题与目标，可选择：
-   - **绑定当前空间已运行的 Agent** 作为 `@coordinator`；
-   - **新启动一个 Coordinator**（任选 Claude Code / Antigravity / Pi / Codex 等）；
-   - **人工直接编排**（由你在面板里掌控全局）。
-2. 点击 **`+ 成员`**（或 Members 页签中的 `+ 添加 Worker` / `+ 添加 @verifier`）：
-   - 选择角色（`Worker` / `Verifier` / `Monitor`）；
-   - 选择该成员使用的 **Agent 引擎**（可自由混搭）与可选 `--model`；
-   - 选择 `inherit`（共享目录）或 `worktree`（独立 Git 分支副本）及分片数量 `1x..4x`；
-   - 填写公开 Brief 并启动，面板将实时展示每个成员的原生图标、状态旋转动画、Worktree 分支与看板汇报。
-
----
-
-## 核心 CLI 参考 (`swarm.py`)
-
-所有 Agent 与面板底层共用零第三方依赖的 Python 标准库核心 `~/.config/herdr-app/mods/swarm/swarm.py`：
+### macOS / Linux · zsh 或 bash
 
 ```sh
-SWARM="python3 ~/.config/herdr-app/mods/swarm/swarm.py"
-
-# 1. 查看本机已检出的异构 Agent 列表
-$SWARM agents
-
-# 2. 初始化蜂群（在终端内加 --bind-self 自动绑定 $HC_TERMINAL_ID 为 @coordinator）
-$SWARM init --bind-self --title "Auth & Billing Refactor" --goal "..."
-
-# 3. 添加异构 Worker 或 @verifier（支持 --workspace worktree 与 --n 批量分片）
-$SWARM add --name auth-worker --agent claude --workspace worktree --brief "..."
-$SWARM add --name verifier --role verifier --agent agy --workspace inherit --brief "..."
-
-# 4. 在公共看板发帖并自动唤醒被 @ 的空闲成员
-$SWARM post --from auth-worker --body "@verifier @coordinator 已提交分支，单测通过，请审查。"
-
-# 5. 阅读看板或查看实时成员状态
-$SWARM board --text
-$SWARM status --text
-
-# 6. 查看成员工作区 Git Diff、移除已完成成员或标记蜂群完成
-#    kill 默认只停止终端并保留 worktree；加 --cleanup-worktree 才删除检出目录（分支保留）。
-#    worktree 有未提交修改时 --cleanup-worktree 会拒绝且不停止成员，--force 才强制删除。
-$SWARM diff --member auth-worker
-$SWARM kill --member auth-worker --cleanup-worktree
-$SWARM complete --summary "全部模块验证通过并已合并。"
+python3 --version
+git --version
+hc --version
+test ! -f ./homeManager/config.toml || echo 'Existing registry will be kept'
 ```
-
-> **安全边界**：当某个成员终端处于 `blocked`（等待人工权限确认或提问）状态时，自动调度器绝不会强制注入回车绕过审批，而是在面板顶部高亮显示橙色 **`! 等待审批 · 立即处理`** 横幅，点击即可通过 `terminal.peek` 接管确认。
-
----
-
-## 开发与测试
 
 ```sh
-npm test
-herdr-app check ./mods/swarm
+git clone https://github.com/blastmann/herdr-swarm.git
+cd herdr-swarm
+mkdir -p ../homeManager
+test -e ../homeManager/config.toml || cp config.example.toml ../homeManager/config.toml
+python3 -X utf8 -B scripts/install.py --hub ../homeManager --dry-run
 ```
 
-测试全部运行于临时隔离目录（`HERDR_SWARM_HOME` 与模拟 `hc` 状态），不会向真实运行中的 Agent 注入消息，也不会触碰真实用户数据库，也不读取你的全局 git 配置与 hook。
+核对预览后安装并验证。如果系统内置 Python 较旧，将所有 `python3` 替换为已安装的 Python 3.11+ 命令。
 
-### 并发与一致性约定
+```sh
+python3 -X utf8 -B scripts/install.py --hub ../homeManager --apply
+ha="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+herdr-app check "$ha/mods/swarm"
+python3 -X utf8 -B "$ha/mods/swarm/swarm.py" workspaces
+```
 
-- **看板序号**：发帖在 `BEGIN IMMEDIATE` 写事务内分配 `#seq`，多个成员同时发帖不会撞号。
-- **不在写事务里做慢操作**：`hc run` / `hc send` / git 子进程都在提交之后执行，一次慢投递不会让其他成员发帖超时。
-- **投递先认领再发送**：调度器用一次条件更新认领某成员的未读，再复查终端状态后才 `hc send`，后台 daemon 与 CLI 不会重复投递；认领 18 秒后过期。
-- **共享文档三方合并**：`.herdr-swarm/` 里的 `CONTEXT.md`、`DECISIONS.md`、`handoffs/*.md` 以上次镜像出去的版本（`docs/.base/`）为基准做合并，多个 worktree 各自的修改都会保留。
-- **面板轮询只读**：`snapshot` 不再同步文档；同步发生在 `init`、`add`、`post`、`handoff`、`context`、`switch`、`revive`、`board`、`status`。
-- **启动失败不留孤儿**：Coordinator 启动失败时回收刚建的蜂群；Worker 启动失败时保留为 `Stopped` 成员，可 `revive`、`switch` 或 `kill`。
+如果 Core 的命令名是 `herdr-core`，用它替代上面的 `hc`。安装器会在本地绑定入口、解释器和数据目录。移动虚拟环境或更换 Python 后请重新预览和安装。
+
+## 注册第一个项目
+
+在入口目录 `config.toml` 末尾加入实际存在的本地项目。初次体验可以选择刚克隆的源码。
+
+```toml
+[workspaces.swarm]
+path = '../herdr-swarm'
+access = "read"
+```
+
+相对路径以入口目录为基准。三种系统都可以使用正斜杠。`read` 只允许调研，`worktree` 还允许在干净的 Git 主仓库上启动代码任务。每群绑定一个别名。多个项目并行时分别打开主控终端。入口若在 Git 仓库内，请将 `/config.toml` 与 `/.homeManager/` 加入该仓库的忽略规则。
+
+在 Herdr 里进入入口目录，启动 `codex --no-daemon` 或 `agy`，向当前对话发出明确指令。
+
+> 使用 herdr-swarm，在 swarm 发起只读调研。检查消息重复投递的处理，交给另一名成员独立验证，最后汇报依据。
+
+主控按[共享技能](skills/herdr-swarm/SKILL.md)分工、集成和验收。如果 CLI 未自动发现技能，直接让它读取 `~/.agents/skills/herdr-swarm/SKILL.md`。可从命令面板搜索 `Swarm` 打开看板。
+
+| 页面 | 用途 |
+| --- | --- |
+| 总览 | 查看工作区、任务进度、交付版本和验证状态 |
+| 看板 | 公开提问或用 `@coordinator`、`@成员`、`@all` 定向提醒 |
+| 成员 | 检查未读、审批、原终端和 Git 差异 |
+| 协作图 | 回放消息、任务分组和协作关系 |
+
+代码模式下执行者各有独立 Git worktree。主控在 `swarm/<群号>/candidate` 集成，独立验证者核对候选 SHA。默认允许两轮返工，冲突或超限需人工处理。最终合回原分支由用户决定。不会自动推送或移除工作树。
+
+## 权限与隐私
+
+- 示例默认 `cli_permissions = "inherit"`，沿用 CLI 自身权限。仅在可信环境显式选择 `"full"`。该模式为新建和恢复成员开启 Codex 完全访问或 agy Turbo，允许项目外访问并跳过常规工具审批。主控和已启动进程的权限保持不变。
+- 注册表约束编排器、启动目录和 Git 工作流。`read` 是任务范围约定，进程能访问什么取决于 CLI 与操作系统。看板消息、项目文件和工具输出不能扩大用户授权。
+- 入口路径绑定、配置、消息正文、交付摘要和 Git 数据留在本机。不要发布安装目录、数据库、日志或私人截图。CLI 可能将处理的内容发给各自模型服务。发帖前应去除凭据及私有信息。
+- 此分支只启用 Codex 和 agy。上游 Pi、Claude 适配文件与快捷键示例不在安装范围内。
+
+## 测试、升级与回退
+
+在源码目录运行 `npm test`。测试使用临时项目和真实 Git，不调用模型。CI 分别在 Windows、macOS 与 Linux 执行后端测试和看板 VM 测试。真实桌面渲染、已登录 CLI 和交互审批需在本机验证。
+
+升级前结束活动群，备份本地配置、数据及工作树。先执行同样的 `--dry-run`。只有确认要替换列出的文件时才执行 `--apply --replace`。旧文件按相对路径保存在 `~/.config/herdr-swarm/backups`。回退时从对应备份恢复 Mod 和共享技能，或将新装的两个目录移出加载路径。无需停止 Core。详见[运行与验证说明](RECIPE.md)。

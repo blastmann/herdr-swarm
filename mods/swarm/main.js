@@ -1,14 +1,10 @@
-// Herdr Swarm: Antigravity-style heterogeneous multi-agent swarm panel.
-// 4-tab layout: Overview (Goal / Tasks / Threads / The team), Board (Search + Rich Feed + Composer),
-// Members (Heterogeneous CLI Engines + Worktree Handoffs + Hot-Swap), Graph (Hive Honeycomb + Mentions + Replay).
+// homeManager Swarm · 总览、公开看板、成员和协作图
 import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import {
   h_flex,
   v_flex,
   InputState,
   Input,
-  TextareaState,
-  Textarea,
   TextView,
   ScrollHandle,
   SliderState,
@@ -19,13 +15,13 @@ import {
 } from "gpui-base";
 import {
   spaces,
-  agents as liveAgents,
   panes,
   terminals,
   theme,
   exec,
   home,
   appHome,
+  readTextFile,
   checking,
   run,
   layout,
@@ -46,21 +42,25 @@ function findNode(node, id) {
   return null;
 }
 
-const DEFAULT_AGENTS = [
-  { key: "claude", label: "Claude Code", icon: "icons/claude.svg", tint: false, installed: true },
-  { key: "antigravity", label: "Antigravity", icon: "icons/antigravity.svg", tint: false, installed: true },
-  { key: "pi", label: "Pi", icon: "icons/pi.svg", tint: true, installed: true },
-  { key: "codex", label: "Codex", icon: "icons/codex.svg", tint: false, installed: false },
-  { key: "cursor", label: "Cursor", icon: "icons/cursor.svg", tint: true, installed: false },
-  { key: "omp", label: "oh-my-pi", icon: "icons/omp.svg", tint: true, installed: false },
-  { key: "grok", label: "Grok", icon: "icons/grok.svg", tint: true, installed: false },
-];
+const REVIEW = { pending: "待提交", review: "验证中", passed: "已通过", rework: "需返工", exhausted: "返工次数已用尽" };
+const STATUS = { active: "进行中", paused: "已暂停", completed: "已完成", archived: "已归档" };
+const CONTROL_HINT = "请通过当前 homeManager 主控 Skill 建群、启动或管理成员、写入文档及集成提交。干预请在看板公开发帖。";
+
+function displayText(value) {
+  return String(value ?? "")
+    .replace(/(?:\b[A-Za-z]:[\\/]|\\\\|~[\\/]|\/(?:Users|home|root|private|tmp|var|mnt|repo|workspace)\/)[^\r\n]*/gi, "[路径已隐藏]")
+    .replace(/\bt[0-9][a-z0-9]*\b/gi, "[终端]");
+}
+
+function needsStartupApproval(member) {
+  return /启动待授权|待授权或启动未就绪|startup approval/i.test(member.delivery_error || "");
+}
 
 const ROLE_LABELS = {
-  coordinator: "Coordinator",
-  worker: "Worker",
-  verifier: "Verifier",
-  monitor: "Monitor",
+  coordinator: "协调者",
+  worker: "执行者",
+  verifier: "验证者",
+  monitor: "观察者",
 };
 
 const WORKER_TONES = ["blue", "emerald", "violet", "amber"];
@@ -203,22 +203,16 @@ function formatBoardTimestamp(epochSeconds) {
 }
 
 function formatDurationSpan(posts) {
-  if (!posts || posts.length < 2) return "just now";
+  if (!posts || posts.length < 2) return "刚刚";
   const first = Number(posts[0]?.created_at || 0);
   const last = Number(posts[posts.length - 1]?.created_at || 0);
   const secs = Math.max(0, Math.round(last - first));
-  if (secs < 60) return `over ${Math.max(1, secs)}s`;
+  if (secs < 60) return `历时 ${Math.max(1, secs)}s`;
   const mins = Math.floor(secs / 60);
-  if (mins < 60) return `over ${mins}m`;
+  if (mins < 60) return `历时 ${mins}m`;
   const hrs = Math.floor(mins / 60);
   const remM = mins % 60;
-  return remM > 0 ? `over ${hrs}h ${remM}m` : `over ${hrs}h`;
-}
-
-function activeSpaceFolder(space, allPanes) {
-  if (!space) return null;
-  const tabIds = new Set((space.tabs ?? []).map(c => c.id));
-  return allPanes.find(p => tabIds.has(p.tab) && p.cwd)?.cwd || space.folder || null;
+  return remM > 0 ? `历时 ${hrs}h ${remM}m` : `over ${hrs}h`;
 }
 
 function truncateText(text, maxLen) {
@@ -230,7 +224,7 @@ function truncateText(text, maxLen) {
 function splitGoalHeadline(title, goal) {
   const g = String(goal || "").trim();
   const t = String(title || "").trim();
-  if (!g) return { headline: t || "Swarm Goal", subline: "" };
+  if (!g) return { headline: t || "协作目标", subline: "" };
   const lines = g.split(/\n+/).map(l => l.trim()).filter(Boolean);
   if (lines.length >= 2) {
     return { headline: lines[0], subline: lines.slice(1).join(" ") };
@@ -347,22 +341,22 @@ function sliderValToSeq(val, maxSeq) {
 
 export default class SwarmPanel extends View {
   init(initialProps, cx) {
-    const p = initialProps ?? props() ?? {};
-    this.python = p.python || "python3";
+    const p = { ...initialProps, ...props() };
+    this.boundSwarmId = p.swarm || "";
+    this.generation = 0;
+    this.workspaces = [];
     this.overlayId = p.overlay || null;
+    this.paneId = p.pane;
     this.width = this.overlayId ? 780 : 420;
     this.tab = p.tab || "overview"; // "overview" | "board" | "members" | "graph"
-    this.graphMode = "hive"; // "hive" | "mentions"
-    this.drawer = null; // null | "new-swarm" | "add-member" | "steer" | "switch" | "diff" | "docs"
+    this.graphMode = "hive";
+    this.drawer = null;
 
     this.swarms = [];
     this.selectedSwarmId = p.swarm || "";
     this.detail = null;
-    this.knownAgents = DEFAULT_AGENTS;
-    this.spaceId = "";
     this.busy = false;
     this.error = "";
-    this.notice = "";
 
     // Overview interactive state
     this.tasksExpanded = false;
@@ -380,9 +374,6 @@ export default class SwarmPanel extends View {
     // Members interactive state
     this.foldedRetired = true;
     this.hoveredMember = null;
-    this.steerTarget = "";
-    this.switchTarget = "";
-    this.switchAgent = "antigravity";
 
     // Graph & Replay state
     this.replaySeq = null; // null = Live
@@ -395,15 +386,6 @@ export default class SwarmPanel extends View {
     // Docs drawer state (.herdr-swarm/ worktree handoffs)
     this.activeDocTab = "CONTEXT.md";
 
-    // Form fields
-    this.coordMode = "existing"; // "existing" | "spawn" | "human"
-    this.coordAddress = "";
-    this.coordAgent = "claude";
-    this.newMemberRole = "worker";
-    this.newMemberAgent = "claude";
-    this.newMemberWorkspace = "worktree";
-    this.newMemberCount = 1;
-    this.cleanupWorktreeOnKill = true;
 
     this.inputFocused = false;
     this.boardScroll = ScrollHandle.new();
@@ -420,7 +402,7 @@ export default class SwarmPanel extends View {
     });
 
     // Retained inputs
-    this.searchInput = InputState.new({ placeholder: "Search" });
+    this.searchInput = InputState.new({ placeholder: "搜索帖子" });
     this.searchInput.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
     this.searchInput.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
     this.searchInput.on("change", (_e, cx) => {
@@ -428,62 +410,17 @@ export default class SwarmPanel extends View {
       cx.notify();
     });
 
-    this.postInput = InputState.new({ placeholder: "Post to shared board (use @coordinator / @all to wake)…" });
+    this.postInput = InputState.new({ placeholder: "公开发帖，可 @成员 或 @all…" });
     this.postInput.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
     this.postInput.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
     this.postInput.on("submit", (_e, cx) => this.submitBoardPost(cx));
-
-    this.swarmTitleInput = InputState.new({ placeholder: "Swarm title (e.g., API Auth & Test Refactor)" });
-    this.swarmTitleInput.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
-    this.swarmTitleInput.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
-
-    this.swarmGoalInput = TextareaState.new({
-      placeholder: "Describe the overall goal, module boundaries, and verification gate…",
-      rows: 4,
-    });
-    this.swarmGoalInput.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
-    this.swarmGoalInput.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
-
-    this.memberNameInput = InputState.new({ placeholder: "Member handle (e.g., auth-api, verifier)" });
-    this.memberNameInput.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
-    this.memberNameInput.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
-
-    this.memberThreadInput = InputState.new({ placeholder: "Optional Thread group (e.g., Final release verification gate)" });
-    this.memberThreadInput.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
-    this.memberThreadInput.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
-
-    this.memberModelInput = InputState.new({ placeholder: "Optional model override (leave blank for default)" });
-    this.memberModelInput.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
-    this.memberModelInput.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
-
-    this.memberBriefInput = TextareaState.new({
-      placeholder: "Public assignment brief (owned files, constraints, verification gate, and who to @mention when done)…",
-      rows: 4,
-    });
-    this.memberBriefInput.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
-    this.memberBriefInput.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
-
-    this.steerInput = InputState.new({ placeholder: "Direct 1-on-1 message to member terminal (off-board)…" });
-    this.steerInput.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
-    this.steerInput.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
-    this.steerInput.on("submit", (_e, cx) => this.submitSteer(cx));
-
-    this.switchModelInput = InputState.new({ placeholder: "Optional new model override (leave blank for default)" });
-    this.switchModelInput.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
-    this.switchModelInput.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
-    this.switchModelInput.on("submit", (_e, cx) => this.submitSwitchEngine(cx));
-
-    this.docAppendInput = InputState.new({ placeholder: "Append note, decision, or handoff checkpoint to .herdr-swarm/…" });
-    this.docAppendInput.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
-    this.docAppendInput.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
-    this.docAppendInput.on("submit", (_e, cx) => this.submitDocAppend(cx));
 
     this.watchHandle = null;
     this.watching = false;
 
     if (checking()) return;
 
-    this.refresh(cx, true);
+    this.refresh(cx);
     this.startEventWatch(cx);
 
     cx.spawn(async cx => {
@@ -522,13 +459,13 @@ export default class SwarmPanel extends View {
     });
 
     cx.timer.every(5000, cx => {
-      if (herdrWindow()?.visible === false) return;
-      if (!this.isPanelShown()) return;
-      if (!this.busy) this.refresh(cx, true);
+      this.refresh(cx);
     });
   }
 
   async close() {
+    this.closed = true;
+    this.generation++;
     this.stopPlayback();
     if (this.watchHandle) {
       this.watchHandle.cancel();
@@ -621,7 +558,12 @@ export default class SwarmPanel extends View {
   }
 
   isPanelShown() {
+    if (this.closed || !herdrWindow()?.visible) return false;
     if (this.overlayId) return true;
+    if (this.paneId) {
+      const pane = panes().find(p => p.pane === this.paneId);
+      return Boolean(pane && spaces().some(s => s.active && s.tabs?.some(t => t.active && t.id === pane.tab)));
+    }
     const root = layout();
     const panel = findNode(root, "panel");
     const body = findNode(root, "panel-body");
@@ -645,28 +587,39 @@ export default class SwarmPanel extends View {
     } else {
       run("layout.select", { stack: "panel-body", child: "swarm" });
       run("layout.show", { id: "panel" });
-      this.refresh(cx, true);
+      this.refresh(cx);
     }
     cx.notify();
+  }
+
+  async installation() {
+    if (this.binding) return this.binding;
+    const raw = await readTextFile(appHome() + "/mods/swarm/hub.json");
+    const pin = raw ? JSON.parse(raw) : {};
+    const windows = herdrWindow()?.platform === "windows";
+    const absolute = path => typeof path === "string" &&
+      (windows ? /^[A-Za-z]:[\\/]/.test(path) : path.startsWith("/"));
+    if (pin.python && !absolute(pin.python)) throw new Error("无效的 Python 绑定");
+    if (pin.state_dir && !absolute(pin.state_dir)) throw new Error("无效的状态目录");
+    // Older installs only pinned the hub. Do not accept executables from panel props.
+    this.binding = {
+      python: pin.python || (windows ? "python3.exe" : "python3"),
+      events: (pin.state_dir || home() + "/.config/herdr-swarm") + "/events",
+    };
+    return this.binding;
   }
 
   startEventWatch(cx) {
     if (this.watching) return;
     this.watching = true;
-    const eventsDir = `${home()}/.config/herdr-swarm/events`;
     cx.spawn(async cx => {
-      try {
-        await this.command(["agents"]);
-      } catch {}
       for (;;) {
         try {
-          const w = watchFolder(eventsDir);
+          const w = watchFolder((await this.installation()).events);
           this.watchHandle = w;
           const changed = await w;
           if (!changed || changed.length === 0) break;
-          if (herdrWindow()?.visible !== false && this.isPanelShown() && !this.busy) {
-            this.refresh(cx, false);
-          }
+          this.refresh(cx);
         } catch {
           break;
         }
@@ -676,46 +629,52 @@ export default class SwarmPanel extends View {
   }
 
   async command(args) {
-    const script = `${appHome()}/mods/swarm/swarm.py`;
-    const res = await exec(this.python, [script, ...args], { timeout: 25000 });
-    let parsed;
-    try {
-      parsed = JSON.parse(res.stdout);
-    } catch {
-      throw new Error((res.stderr || res.stdout || "Swarm core returned non-JSON output.").trim());
-    }
-    if (res.code !== 0 || !parsed.ok) {
-      const error = new Error(parsed.error?.message || "Swarm operation failed.");
-      error.code = parsed.error?.code || "";
-      throw error;
-    }
+    if (checking() || !["snapshot", "post", "set", "diff"].includes(args[0])) throw new Error("操作不可用");
+    const { python } = this.binding || await this.installation();
+    const res = await exec(python, ["-X", "utf8", "-B", appHome() + "/mods/swarm/swarm.py", ...args]);
+    const parsed = JSON.parse(res.stdout);
+    if (res.code !== 0 || !parsed.ok) throw new Error("操作失败");
     return parsed.data;
   }
 
-  refresh(cx, dispatch = false) {
-    const space = spaces().find(s => s.active);
-    const spaceId = space?.id || "";
-    const cwd = activeSpaceFolder(space, panes()) || "";
-    if (spaceId !== this.spaceId) {
-      this.spaceId = spaceId;
-      if (!props()?.swarm) this.selectedSwarmId = "";
-    }
-    if (this.busy) return;
+  selectSwarm(id, cx) {
+    if (this.boundSwarmId || id === this.detail?.swarm?.swarm_id) return;
+    // Invalidate even A → B → A replies, including pending writes and Diff.
+    this.generation++;
+    this.selectedSwarmId = id;
+    this.detail = this.diffSnapshot = this.drawer = null;
+    this.busy = false;
+    this.error = this.memberFilter = this.searchQuery = this.selectedHexId = "";
+    this.hoveredMember = null;
+    this.showFilterBar = this.tasksExpanded = false;
+    this.postInput.set_value("");
+    this.searchInput.set_value("");
+    this.kindFilter = "all";
+    this.follow = true;
+    this.lastMaxSeq = this.selectedPostSeq = 0;
+    this.expandedThreads.clear();
+    this.expandedPosts.clear();
+    this.activeDocTab = "CONTEXT.md";
+    this.stopPlayback();
+    this.replaySeq = null;
+    this.replaySlider.set_value(1000);
+    this.refresh(cx);
+    cx.notify();
+  }
+
+  refresh(cx) {
+    if (checking() || this.busy || !this.isPanelShown()) return;
     this.busy = true;
-    const reqSwarm = this.selectedSwarmId;
+    const generation = this.generation;
+    const id = this.boundSwarmId || this.selectedSwarmId;
     cx.spawn(async cx => {
       try {
-        const cliArgs = ["snapshot"];
-        if (spaceId) cliArgs.push("--space", spaceId);
-        if (cwd) cliArgs.push("--cwd", cwd);
-        if (reqSwarm) cliArgs.push("--swarm", reqSwarm);
-        if (dispatch) cliArgs.push("--dispatch");
-        const snap = await this.command(cliArgs);
+        const snap = await this.command(id ? ["snapshot", "--swarm", id] : ["snapshot"]);
+        if (generation !== this.generation) return;
         this.swarms = snap.swarms || [];
+        this.workspaces = snap.workspaces || [];
+        if (id && snap.active?.swarm?.swarm_id !== id) throw new Error("群不匹配");
         this.detail = snap.active || null;
-        if (Array.isArray(snap.installed_agents) && snap.installed_agents.length > 0) {
-          this.knownAgents = snap.installed_agents;
-        }
         if (this.detail?.swarm?.swarm_id) {
           this.selectedSwarmId = this.detail.swarm.swarm_id;
           const posts = this.filteredPosts();
@@ -735,11 +694,15 @@ export default class SwarmPanel extends View {
           }
         }
         this.error = "";
-      } catch (err) {
-        this.error = String(err?.message ?? err);
+      } catch {
+        if (generation !== this.generation) return;
+        this.detail = this.drawer = this.diffSnapshot = null;
+        this.error = "无法读取当前群，请刷新或联系 homeManager 主控检查授权。";
       } finally {
-        this.busy = false;
-        cx.notify();
+        if (generation === this.generation) {
+          this.busy = false;
+          cx.notify();
+        }
       }
     });
   }
@@ -756,11 +719,14 @@ export default class SwarmPanel extends View {
       let state = m.state;
       if (m.lifecycle === "killed") {
         state = "killed";
+      } else if (m.delivery_error || state === "blocked") {
+        state = "blocked";
       } else if (term) {
         if (term.state !== "live") state = "stopped";
         else if (term.status === "blocked" || term.status === "error") state = "blocked";
         else if (term.status === "working") state = "working";
-        else state = "waiting";
+        else if (["idle", "done"].includes(term.status)) state = "waiting";
+        else state = "unknown";
       }
       const prog = pane?.program ?? term?.program ?? null;
       return {
@@ -770,7 +736,7 @@ export default class SwarmPanel extends View {
         paneId: pane?.pane ?? null,
         icon: prog?.icon || m.icon,
         tint: prog?.icon ? Boolean(prog.tint) : Boolean(m.tint),
-        liveTitle: term?.title || pane?.title || "",
+        generation: this.generation,
       };
     });
   }
@@ -783,7 +749,7 @@ export default class SwarmPanel extends View {
     return all.filter(p => {
       if (p.seq > maxSeq) return false;
       if (this.kindFilter === "done") {
-        const isDone = p.kind === "done" || /\[(done|verified|complete)\]/i.test(p.body || "");
+        const isDone = ["handoff", "verification", "done"].includes(p.kind);
         if (!isDone) return false;
       } else if (this.kindFilter === "brief" && p.kind !== "brief") {
         return false;
@@ -830,8 +796,8 @@ export default class SwarmPanel extends View {
       const done = wt.filter(tk => tk.status === "done").length;
       threads.push({
         id: "other",
-        title: workers.length === 1 ? truncateText(workers[0].name, 36) : "Other",
-        description: `${workers.length} worker(s) collaborating on the shared board.`,
+        title: workers.length === 1 ? truncateText(workers[0].name, 36) : "其他任务",
+        description: `${workers.length} 名成员正在公开协作。`,
         members: workers.map(w => w.name),
         tasks: wt,
         done_count: done,
@@ -844,8 +810,8 @@ export default class SwarmPanel extends View {
       const done = vt.filter(tk => tk.status === "done").length;
       threads.push({
         id: "verification-gate",
-        title: "Final verification gate",
-        description: "Verify worker branches, run test suite, and sign off.",
+        title: "最终验证",
+        description: "检查分支并执行测试。",
         members: verifiers.map(v => v.name),
         tasks: vt,
         done_count: done,
@@ -914,8 +880,8 @@ export default class SwarmPanel extends View {
     const pendingMentionFrom = new Map(); // target -> sender
     for (const p of visiblePosts) {
       sentCount.set(p.sender, (sentCount.get(p.sender) ?? 0) + 1);
-      // Sender replying clears pending mention for sender
-      pendingMentionFrom.delete(p.sender);
+      // Only an explicit read clears live mentions. Replays approximate this by replies.
+      if (!isLive) pendingMentionFrom.delete(p.sender);
       for (const target of p.expanded_recipients ?? []) {
         recvCount.set(target, (recvCount.get(target) ?? 0) + 1);
         const key = `${p.sender}->${target}`;
@@ -924,7 +890,8 @@ export default class SwarmPanel extends View {
         prev.lastSeq = p.seq;
         prev.lastKind = p.kind;
         edgeMap.set(key, prev);
-        if (target !== p.sender && p.kind !== "done") {
+        const readThrough = memberMap.get(target)?.last_read_seq || 0;
+        if (target !== p.sender && p.kind !== "done" && (!isLive || p.seq > readThrough)) {
           pendingMentionFrom.set(target, p.sender);
         }
       }
@@ -1007,254 +974,41 @@ export default class SwarmPanel extends View {
     cx.notify();
   }
 
-  openNewSwarmDrawer(cx) {
-    const space = spaces().find(s => s.active);
-    const spaceAgents = liveAgents().filter(a => a.space === space?.id);
-    if (spaceAgents.length > 0) {
-      const focusedAgent = spaceAgents.find(a => a.focused) || spaceAgents[0];
-      this.coordMode = "existing";
-      this.coordAddress = focusedAgent.address;
-    } else {
-      this.coordMode = "spawn";
-      const firstInstalled = this.knownAgents.find(a => a.installed) || this.knownAgents[0];
-      this.coordAgent = firstInstalled?.key || "claude";
-    }
-    this.drawer = this.drawer === "new-swarm" ? null : "new-swarm";
-    this.error = "";
-    cx.notify();
-    if (this.drawer === "new-swarm") {
-      cx.timer.after(60, () => this.swarmTitleInput.focus());
-    }
-  }
-
-  openAddMemberDrawer(defaultRole = "worker", cx) {
-    this.newMemberRole = defaultRole;
-    if (defaultRole === "verifier") {
-      if (!this.memberNameInput.value().trim()) this.memberNameInput.set_value("verifier");
-      this.newMemberWorkspace = "inherit";
-      if (!this.memberThreadInput.value().trim()) this.memberThreadInput.set_value("Final release verification gate");
-    } else if (defaultRole === "monitor") {
-      if (!this.memberNameInput.value().trim()) this.memberNameInput.set_value("monitor");
-      this.newMemberWorkspace = "inherit";
-    } else {
-      this.newMemberWorkspace = "worktree";
-    }
-    const firstInstalled = this.knownAgents.find(a => a.installed) || this.knownAgents[0];
-    if (!this.newMemberAgent && firstInstalled) this.newMemberAgent = firstInstalled.key;
-    this.drawer = this.drawer === "add-member" ? null : "add-member";
-    this.error = "";
-    cx.notify();
-    if (this.drawer === "add-member") {
-      cx.timer.after(60, () => this.memberNameInput.focus());
-    }
-  }
-
-  submitCreateSwarm(cx) {
-    if (this.busy) return;
-    const space = spaces().find(s => s.active);
-    const cwd = activeSpaceFolder(space, panes()) || home();
-    const title = this.swarmTitleInput.value().trim();
-    const goal = this.swarmGoalInput.value().trim();
-    if (!title && !goal) {
-      this.error = "Please enter a swarm title or goal.";
-      cx.notify();
-      return;
-    }
+  perform(cx, args, onSuccess) {
+    const id = this.detail?.swarm?.swarm_id;
+    if (checking() || !id || this.busy || id !== this.selectedSwarmId) return;
+    const generation = this.generation;
+    const [action, ...options] = args;
     this.busy = true;
     this.error = "";
     cx.spawn(async cx => {
       try {
-        const args = ["init", "--cwd", cwd];
-        if (space?.id) args.push("--space", space.id);
-        if (title) args.push("--title", title);
-        if (goal) args.push("--goal", goal);
-        if (this.coordMode === "existing" && this.coordAddress) {
-          args.push("--coordinator-address", this.coordAddress);
-        } else if (this.coordMode === "spawn") {
-          args.push("--coordinator-agent", this.coordAgent);
-        } else {
-          args.push("--coordinator-agent", "human");
-        }
-        const created = await this.command(args);
-        this.selectedSwarmId = created.swarm?.swarm_id || "";
-        this.detail = created;
-        this.swarmTitleInput.set_value("");
-        this.swarmGoalInput.set_value("");
-        this.drawer = null;
-        this.tab = "overview";
-        this.notice = `Swarm "${created.swarm?.title}" ready (.herdr-swarm/ initialized)`;
-      } catch (err) {
-        this.error = String(err?.message ?? err);
-      } finally {
+        const data = await this.command([action, "--swarm", id, ...options]);
+        if (generation !== this.generation) return;
+        onSuccess?.(data, cx);
         this.busy = false;
-        this.refresh(cx, true);
-        cx.notify();
-      }
-    });
-  }
-
-  submitAddMember(cx) {
-    if (this.busy || !this.detail?.swarm?.swarm_id) return;
-    const name = this.memberNameInput.value().trim();
-    const brief = this.memberBriefInput.value().trim();
-    const model = this.memberModelInput.value().trim();
-    const thread = this.memberThreadInput.value().trim();
-    if (!name) {
-      this.error = "Please enter a member handle (e.g., api-worker or verifier).";
-      cx.notify();
-      return;
-    }
-    if (!brief) {
-      this.error = "Please enter an assignment brief.";
-      cx.notify();
-      return;
-    }
-    const swarmId = this.detail.swarm.swarm_id;
-    this.busy = true;
-    this.error = "";
-    cx.spawn(async cx => {
-      try {
-        const args = [
-          "add",
-          "--swarm",
-          swarmId,
-          "--name",
-          name,
-          "--agent",
-          this.newMemberAgent,
-          "--role",
-          this.newMemberRole,
-          "--workspace",
-          this.newMemberWorkspace,
-          "--brief",
-          brief,
-          "--n",
-          String(this.newMemberCount),
-        ];
-        if (model) args.push("--model", model);
-        if (thread) args.push("--thread", thread);
-        const res = await this.command(args);
-        this.memberNameInput.set_value("");
-        this.memberBriefInput.set_value("");
-        this.memberModelInput.set_value("");
-        this.memberThreadInput.set_value("");
-        this.newMemberCount = 1;
-        this.drawer = null;
-        this.notice = `Spawned ${res.added?.map(a => `@${a.name}`).join(", ")}`;
-      } catch (err) {
-        this.error = String(err?.message ?? err);
-      } finally {
+        if (action !== "diff") this.refresh(cx);
+      } catch {
+        if (generation !== this.generation) return;
         this.busy = false;
-        this.refresh(cx, false);
-        cx.notify();
+        this.error = "操作失败，请检查群状态或联系 homeManager 主控。";
       }
+      cx.notify();
     });
   }
 
   submitBoardPost(cx) {
-    const swarmId = this.detail?.swarm?.swarm_id;
     const body = this.postInput.value().trim();
-    if (!swarmId || !body || this.busy) return;
-    this.busy = true;
-    this.error = "";
-    cx.spawn(async cx => {
-      try {
-        await this.command(["post", "--swarm", swarmId, "--from", "user", "--body", body]);
-        this.postInput.set_value("");
-        this.follow = true;
-        this.replaySeq = null;
-        this.replaySlider.set_value(1000);
-      } catch (err) {
-        this.error = String(err?.message ?? err);
-      } finally {
-        this.busy = false;
-        this.refresh(cx, false);
-        cx.notify();
-      }
-    });
-  }
-
-  submitSteer(cx) {
-    const swarmId = this.detail?.swarm?.swarm_id;
-    const text = this.steerInput.value().trim();
-    const target = this.steerTarget;
-    if (!swarmId || !target || !text || this.busy) return;
-    this.busy = true;
-    this.error = "";
-    cx.spawn(async cx => {
-      try {
-        await this.command(["steer", "--swarm", swarmId, "--member", target, "--body", text]);
-        this.steerInput.set_value("");
-        this.drawer = null;
-        this.notice = `Sent direct message to @${target}`;
-      } catch (err) {
-        this.error = String(err?.message ?? err);
-      } finally {
-        this.busy = false;
-        cx.notify();
-      }
-    });
-  }
-
-  submitSwitchEngine(cx) {
-    const swarmId = this.detail?.swarm?.swarm_id;
-    const target = this.switchTarget;
-    const agent = this.switchAgent;
-    const model = this.switchModelInput.value().trim();
-    if (!swarmId || !target || !agent || this.busy) return;
-    this.busy = true;
-    this.error = "";
-    cx.spawn(async cx => {
-      try {
-        const args = ["switch", "--swarm", swarmId, "--member", target, "--agent", agent];
-        if (model) args.push("--model", model);
-        const res = await this.command(args);
-        this.switchModelInput.set_value("");
-        this.drawer = null;
-        this.notice = `Switched @${target} to ${res.agent_label || agent} (git checkpoint synced to handoffs/${target}.md)`;
-      } catch (err) {
-        this.error = String(err?.message ?? err);
-      } finally {
-        this.busy = false;
-        this.refresh(cx, false);
-        cx.notify();
-      }
-    });
-  }
-
-  submitDocAppend(cx) {
-    const swarmId = this.detail?.swarm?.swarm_id;
-    const text = this.docAppendInput.value().trim();
-    if (!swarmId || !text || this.busy) return;
-    this.busy = true;
-    this.error = "";
-    cx.spawn(async cx => {
-      try {
-        if (this.activeDocTab === "DECISIONS.md") {
-          await this.command(["context", "--swarm", swarmId, "--decision", text]);
-          this.notice = "Decision recorded & mirrored across all worktrees";
-        } else if (this.activeDocTab.startsWith("handoffs/")) {
-          const member = this.activeDocTab.replace(/^handoffs\//, "").replace(/\.md$/, "");
-          await this.command(["handoff", "--swarm", swarmId, "--member", member, "--notes", text, "--include-git"]);
-          this.notice = `Handoff checkpoint synced to .herdr-swarm/handoffs/${member}.md`;
-        } else {
-          await this.command(["context", "--swarm", swarmId, "--append", text]);
-          this.notice = "CONTEXT.md updated & mirrored across all worktrees";
-        }
-        this.docAppendInput.set_value("");
-      } catch (err) {
-        this.error = String(err?.message ?? err);
-      } finally {
-        this.busy = false;
-        this.refresh(cx, false);
-        cx.notify();
-      }
+    if (!body) return;
+    this.perform(cx, ["post", "--from", "user", "--body", body], (_data, taskCx) => {
+      if (this.postInput.value().trim() === body) this.postInput.set_value("");
+      this.follow = true;
+      this.setReplaySeq(null, taskCx);
     });
   }
 
   memberAction(action, member, cx) {
-    const swarmId = this.detail?.swarm?.swarm_id;
-    if (!swarmId || this.busy) return;
+    if (checking() || !this.detail || member.generation !== this.generation) return;
     if (action === "peek" && member.terminal_address) {
       run("terminal.peek", { terminal: member.terminal_address });
       return;
@@ -1273,77 +1027,16 @@ export default class SwarmPanel extends View {
       cx.notify();
       return;
     }
-    if (action === "steer") {
-      this.steerTarget = member.name;
-      this.drawer = "steer";
-      cx.notify();
-      cx.timer.after(60, () => this.steerInput.focus());
-      return;
+    if (action === "diff") {
+      this.perform(cx, ["diff", "--member", member.name], data => {
+        this.diffSnapshot = { ...data, name: member.name };
+        this.drawer = "diff";
+      });
     }
-    if (action === "switch") {
-      this.switchTarget = member.name;
-      const alt = this.knownAgents.find(a => a.installed && a.key !== member.agent_key) || this.knownAgents[0];
-      this.switchAgent = alt?.key || "antigravity";
-      this.switchModelInput.set_value("");
-      this.drawer = "switch";
-      this.error = "";
-      cx.notify();
-      return;
-    }
-    this.busy = true;
-    this.error = "";
-    cx.spawn(async cx => {
-      try {
-        if (action === "kill") {
-          const args = ["kill", "--swarm", swarmId, "--member", member.name];
-          let keptDirty = false;
-          try {
-            await this.command(this.cleanupWorktreeOnKill ? [...args, "--cleanup-worktree"] : args);
-          } catch (err) {
-            // Uncommitted work in the worktree: still retire the member, but keep its checkout
-            if (err?.code !== "worktree_dirty") throw err;
-            await this.command(args);
-            keptDirty = true;
-          }
-          this.notice = keptDirty
-            ? `Retired @${member.name} (worktree kept: it has uncommitted changes)`
-            : `Retired @${member.name}`;
-        } else if (action === "revive") {
-          await this.command(["revive", "--swarm", swarmId, "--member", member.name]);
-          this.notice = `Revived @${member.name} with .herdr-swarm/ handoff context`;
-        } else if (action === "diff") {
-          this.diffSnapshot = await this.command(["diff", "--swarm", swarmId, "--member", member.name]);
-          this.drawer = "diff";
-        }
-      } catch (err) {
-        this.error = String(err?.message ?? err);
-      } finally {
-        this.busy = false;
-        this.refresh(cx, false);
-        cx.notify();
-      }
-    });
   }
 
-  setSwarmStatus(nextStatus, cx) {
-    const swarmId = this.detail?.swarm?.swarm_id;
-    if (!swarmId || this.busy) return;
-    this.busy = true;
-    cx.spawn(async cx => {
-      try {
-        if (nextStatus === "completed") {
-          await this.command(["complete", "--swarm", swarmId]);
-        } else {
-          await this.command(["set", "--swarm", swarmId, "--status", nextStatus]);
-        }
-      } catch (err) {
-        this.error = String(err?.message ?? err);
-      } finally {
-        this.busy = false;
-        this.refresh(cx, false);
-        cx.notify();
-      }
-    });
+  setSwarmStatus(status, cx) {
+    if (status === "active" || status === "paused") this.perform(cx, ["set", "--status", status]);
   }
 
   handleKey(e, cx) {
@@ -1351,15 +1044,6 @@ export default class SwarmPanel extends View {
       if (e.key === "escape") {
         this.searchInput.blur();
         this.postInput.blur();
-        this.swarmTitleInput.blur();
-        this.swarmGoalInput.blur();
-        this.memberNameInput.blur();
-        this.memberThreadInput.blur();
-        this.memberModelInput.blur();
-        this.memberBriefInput.blur();
-        this.steerInput.blur();
-        this.switchModelInput.blur();
-        this.docAppendInput.blur();
         this.handle.focus();
         cx.stop_propagation();
         cx.notify();
@@ -1449,7 +1133,7 @@ export default class SwarmPanel extends View {
         .items_center()
         .flex_none()
         .child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(c.blue).spin(900))
-        .when(!compact, el => el.child(div().text_size(11).text_color(c.blue).child("Active")));
+        .when(!compact, el => el.child(div().text_size(11).text_color(c.blue).child("进行中")));
     }
     if (state === "blocked") {
       return div()
@@ -1463,7 +1147,7 @@ export default class SwarmPanel extends View {
         .text_color(c.amber)
         .flex()
         .items_center()
-        .child(compact ? "!" : "Needs you");
+        .child(compact ? "!" : "待处理");
     }
     if (state === "waiting") {
       return h_flex()
@@ -1471,7 +1155,7 @@ export default class SwarmPanel extends View {
         .items_center()
         .flex_none()
         .child(div().size(7).rounded(4).border(1.5).border_color(c.dim))
-        .when(!compact, el => el.child(div().text_size(11).text_color(c.dim).child("Waiting")));
+        .when(!compact, el => el.child(div().text_size(11).text_color(c.dim).child("待命")));
     }
     if (state === "stopped") {
       return div()
@@ -1484,7 +1168,7 @@ export default class SwarmPanel extends View {
         .text_color(c.muted)
         .flex()
         .items_center()
-        .child("Stopped");
+        .child("已停止");
     }
     return div()
       .flex_none()
@@ -1495,7 +1179,7 @@ export default class SwarmPanel extends View {
       .text_color(c.dim)
       .flex()
       .items_center()
-      .child("Retired");
+      .child(state === "killed" ? "已退出" : "未知");
   }
 
   ghostBtn(c, id, content, tip, onClick, active = false) {
@@ -1545,54 +1229,23 @@ export default class SwarmPanel extends View {
               .font_semibold()
               .text_size(compactHdr ? 14 : 15)
               .text_color(c.fg)
-              .child(sw ? sw.title : "Swarm")
+              .child(sw ? displayText(sw.title) : "协作看板")
           )
           .when(Boolean(sw), el =>
             el.child(
               this.ghostBtn(
                 c,
                 "hdr-docs",
-                compactHdr ? "Docs" : docsCount > 0 ? `Docs ${docsCount}` : "Docs",
-                "Worktree context & handoff Markdown files (.herdr-swarm/)",
+                compactHdr ? "文档" : docsCount > 0 ? `文档 ${docsCount}` : "文档",
+                "查看交接文档",
                 (_e, cx) => this.openDocsDrawer(this.activeDocTab, cx),
                 this.drawer === "docs"
               )
             )
           )
-          .when(Boolean(sw), el =>
-            el.child(
-              this.ghostBtn(
-                c,
-                "hdr-add-member",
-                "+",
-                "Add heterogeneous worker / verifier",
-                (_e, cx) => this.openAddMemberDrawer("worker", cx),
-                this.drawer === "add-member"
-              )
-            )
-          )
-          .when(!compactHdr || !sw, el =>
-            el.child(
-              this.ghostBtn(
-                c,
-                "hdr-new-swarm",
-                "New",
-                "Create a new heterogeneous Swarm",
-                (_e, cx) => this.openNewSwarmDrawer(cx),
-                this.drawer === "new-swarm"
-              )
-            )
-          )
-          .when(!this.overlayId, el =>
-            el.child(
-              this.ghostBtn(
-                c,
-                "hdr-expand",
-                svg("mods/swarm/expand.svg").size(13),
-                "Open expanded Swarm window",
-                () => run("mod.open", { name: "swarm" })
-              )
-            )
+          .when(["active", "paused"].includes(sw?.status), el =>
+            el.child(this.ghostBtn(c, "hdr-pause", sw.status === "paused" ? "继续" : "暂停",
+              "暂停或继续当前群", (_e, cx) => this.setSwarmStatus(sw.status === "paused" ? "active" : "paused", cx)))
           )
           .when(!compactHdr, el =>
             el.child(
@@ -1600,8 +1253,8 @@ export default class SwarmPanel extends View {
                 c,
                 "hdr-refresh",
                 svg("mods/swarm/refresh.svg").size(12.5),
-                "Refresh swarm snapshot & worktree handoffs",
-                (_e, cx) => this.refresh(cx, true)
+                "刷新群状态与交接文档",
+                (_e, cx) => this.refresh(cx)
               )
             )
           )
@@ -1615,13 +1268,13 @@ export default class SwarmPanel extends View {
                 .items_center()
                 .flex_none()
                 .cursor_pointer()
-                .tooltip(isReplaying ? "Click to return to Live" : "Live swarm state")
+                .tooltip(isReplaying ? "返回实时状态" : "实时群状态")
                 .on_click((_e, cx) => {
                   if (this.replaySeq !== null) {
                     this.stopPlayback();
                     this.setReplaySeq(null, cx);
                   } else {
-                    this.refresh(cx, true);
+                    this.refresh(cx);
                   }
                 })
                 .child(
@@ -1634,18 +1287,27 @@ export default class SwarmPanel extends View {
                   div()
                     .text_size(12.5)
                     .text_color(isReplaying ? c.blue : c.muted)
-                    .child(isReplaying ? `#${this.replaySeq}` : "Live")
+                    .child(isReplaying ? `#${this.replaySeq}` : "实时")
                 )
             )
           )
           .when(Boolean(this.overlayId), el =>
             el.child(
-              this.ghostBtn(c, "hdr-close-overlay", "✕", "Close Swarm window (Esc)", () => closeOverlay(this.overlayId))
+              this.ghostBtn(c, "hdr-close-overlay", "✕", "关闭窗口 (Esc)", () => closeOverlay(this.overlayId))
             )
           )
       )
-      // Optional multi-swarm switcher strip when > 1 swarms exist
-      .when(this.swarms.length > 1, el =>
+      .when(Boolean(sw), el => el.child(
+        v_flex().px(16).pb(8).gap(4).text_size(12).text_color(c.muted)
+          .child(div().id("workspace-status").child(`项目 · ${displayText(sw.workspace_id || "未知")}   ·   ${STATUS[sw.status] || "未知"}`))
+          .when(sw.launch_permissions === "full", row => row.child(div().text_color(c.amber)
+            .tooltip("仅新启动和恢复的成员生效，现有进程保持原权限")
+            .child("新成员 · 完全访问，免工具审批")))
+          .child(div().id("candidate-status").tooltip(displayText(sw.candidate_sha || "暂无候选提交"))
+            .child(`${sw.mode === "research" ? "交付版本" : "候选提交"} · ${sw.candidate_sha?.slice(0, 12) || "暂无"}   验证 · ${REVIEW[sw.review_status] || "未知"}`))
+          .when(Boolean(sw.reason), row => row.child(div().text_color(c.amber).child("待处理 · " + displayText(sw.reason))))
+      ))
+      .when(!this.boundSwarmId && this.swarms.length > (sw ? 1 : 0), el =>
         el.child(
           h_flex()
             .id("swarm-switcher")
@@ -1673,15 +1335,8 @@ export default class SwarmPanel extends View {
                   .text_size(11.5)
                   .text_color(on ? c.fg : c.muted)
                   .hover(st => st.bg(c.cardHover))
-                  .on_click((_e, cx) => {
-                    this.selectedSwarmId = s.swarm_id;
-                    this.memberFilter = "";
-                    this.stopPlayback();
-                    this.replaySeq = null;
-                    this.replaySlider.set_value(1000);
-                    this.refresh(cx, false);
-                  })
-                  .child(div().max_w(160).truncate().child(s.title))
+                  .on_click((_e, cx) => this.selectSwarm(s.swarm_id, cx))
+                  .child(div().max_w(220).truncate().child(displayText(`${s.workspace_id} · ${s.title}`)))
                   .child(div().text_size(10.5).text_color(c.dim).child(String(s.post_count)));
               })
             )
@@ -1734,16 +1389,16 @@ export default class SwarmPanel extends View {
       .bg(c.bg)
       .border_b(1)
       .border_color(c.borderSubtle)
-      .child(tabItem("overview", "Overview", null))
-      .child(tabItem("board", "Board", postCount))
-      .child(tabItem("members", "Members", activeMembersCount))
-      .child(tabItem("graph", "Graph", null));
+      .child(tabItem("overview", "总览", null))
+      .child(tabItem("board", "看板", postCount))
+      .child(tabItem("members", "成员", activeMembersCount))
+      .child(tabItem("graph", "协作图", null));
   }
 
   renderBlockedBanner(c, members) {
     const blocked = members.filter(m => m.state === "blocked");
     if (!blocked.length) return null;
-    const first = blocked[0];
+    const first = blocked.find(m => needsStartupApproval(m) && m.terminal_address) || blocked.find(m => m.terminal_address) || blocked[0];
     return h_flex()
       .px(16)
       .py(8)
@@ -1753,8 +1408,9 @@ export default class SwarmPanel extends View {
       .bg(c.amberSoft)
       .border_b(1)
       .border_color(c.amber + "55")
-      .child(div().text_size(12).font_semibold().text_color(c.amber).child(`! ${blocked.length} member waiting for approval`))
-      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(c.fg).child(`@${first.name} (${first.agent_label})`))
+      .child(div().text_size(12).font_semibold().text_color(c.amber).child(`${blocked.length} 人待处理`))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(c.fg)
+        .child(`@${first.name} · ${needsStartupApproval(first) ? "启动待授权" : displayText(first.delivery_error || "需人工确认")}`))
       .when(Boolean(first.terminal_address), el =>
         el.child(
           div()
@@ -1769,28 +1425,8 @@ export default class SwarmPanel extends View {
             .flex()
             .items_center()
             .cursor_pointer()
-            .on_click(() => run("terminal.peek", { terminal: first.terminal_address }))
-            .child("Inspect")
-        )
-      )
-      .when(first.agent_key !== "human", el =>
-        el.child(
-          div()
-            .id(`switch-blocked-${first.name}`)
-            .px(9)
-            .h(23)
-            .rounded(6)
-            .bg(c.card)
-            .border(1)
-            .border_color(c.amber + "88")
-            .text_color(c.fg)
-            .text_size(11.5)
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .hover(s => s.bg(c.cardHover))
-            .on_click((_e, cx) => this.memberAction("switch", first, cx))
-            .child("Switch Engine")
+            .on_click((_e, cx) => this.memberAction("peek", first, cx))
+            .child("查看终端")
         )
       );
   }
@@ -1802,7 +1438,7 @@ export default class SwarmPanel extends View {
   renderOverviewPane(c, members) {
     const sw = this.detail?.swarm;
     const { threads, tasks, summary } = this.resolvedThreadsAndTasks(members);
-    const { headline, subline } = splitGoalHeadline(sw?.title, sw?.goal);
+    const { headline, subline } = splitGoalHeadline(displayText(sw?.title), displayText(sw?.goal));
     const allTasksDone = summary.total > 0 && summary.done === summary.total;
     const memberMap = new Map(members.map(m => [m.name, m]));
 
@@ -1832,7 +1468,7 @@ export default class SwarmPanel extends View {
             h_flex()
               .items_center()
               .justify_between()
-              .child(div().text_size(11).font_medium().text_color(c.dim).child("GOAL"))
+              .child(div().text_size(11).font_medium().text_color(c.dim).child("目标"))
               .child(
                 div()
                   .id("overview-open-docs")
@@ -1849,7 +1485,7 @@ export default class SwarmPanel extends View {
                   .cursor_pointer()
                   .hover(s => s.bg(c.cardHover).text_color(c.fg))
                   .on_click((_e, cx) => this.openDocsDrawer("CONTEXT.md", cx))
-                  .child(`.herdr-swarm/ · ${handoffCount} handoff${handoffCount === 1 ? "" : "s"}`)
+                  .child(`交接文档 · ${handoffCount}`)
               )
           )
           .child(div().text_size(15.5).font_semibold().text_color(c.fg).child(headline))
@@ -1898,8 +1534,8 @@ export default class SwarmPanel extends View {
                   .gap(5)
                   .items_center()
                   .flex_1()
-                  .child(div().text_size(13.5).font_semibold().text_color(c.fg).child(`${summary.done} of ${summary.total}`))
-                  .child(div().text_size(13.5).text_color(c.muted).child("tasks done"))
+                  .child(div().text_size(13.5).font_semibold().text_color(c.fg).child(`${summary.done} / ${summary.total}`))
+                  .child(div().text_size(13.5).text_color(c.muted).child("项任务已完成"))
               )
               .child(
                 svg(this.tasksExpanded ? "mods/swarm/chev-down.svg" : "mods/swarm/chev-down.svg")
@@ -1931,7 +1567,7 @@ export default class SwarmPanel extends View {
                           .flex_none()
                           .bg(done ? c.green : blocked ? c.amber : tk.status === "in_progress" ? c.blue : c.dim)
                       )
-                      .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(done ? c.muted : c.fg).child(tk.title))
+                      .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(done ? c.muted : c.fg).child(displayText(tk.title)))
                       .when(Boolean(tk.member), x =>
                         x.child(
                           div()
@@ -1954,7 +1590,7 @@ export default class SwarmPanel extends View {
       // 3. Threads Section
       .when(threads.length > 0, el =>
         el
-          .child(div().pt(6).text_size(13.5).font_semibold().text_color(c.fg).child("Threads"))
+          .child(div().pt(6).text_size(13.5).font_semibold().text_color(c.fg).child("任务组"))
           .child(
             v_flex()
               .gap(10)
@@ -1964,7 +1600,7 @@ export default class SwarmPanel extends View {
                   const isBlocked = th.status === "blocked";
                   const isActive = th.status === "active";
                   const dotColor = isDone ? c.green : isBlocked ? c.amber : isActive ? c.blue : c.dim;
-                  const statusLabel = isDone ? "Done" : isBlocked ? "Needs you" : isActive ? "Active" : "Pending";
+                  const statusLabel = isDone ? "已完成" : isBlocked ? "待处理" : isActive ? "进行中" : "待处理";
                   const ratio = th.total_count > 0 ? Math.min(1, th.done_count / th.total_count) : 0;
                   const fillW = Math.max(ratio > 0 ? 4 : 0, Math.round(ratio * 28));
                   const expanded = this.expandedThreads.has(th.id);
@@ -1994,7 +1630,7 @@ export default class SwarmPanel extends View {
                             .gap(8)
                             .items_center()
                             .child(div().size(7).rounded(4).flex_none().bg(dotColor))
-                            .child(div().min_w(0).truncate().text_size(14).font_semibold().text_color(c.fg).child(th.title))
+                            .child(div().min_w(0).truncate().text_size(14).font_semibold().text_color(c.fg).child(displayText(th.title)))
                             .child(div().flex_none().text_size(12.5).text_color(c.dim).child(statusLabel))
                             .child(div().flex_1())
                             .child(
@@ -2020,7 +1656,7 @@ export default class SwarmPanel extends View {
                             )
                         )
                         .when(Boolean(th.description), x =>
-                          x.child(div().pl(15).text_size(12.8).line_height(1.4).text_color(c.muted).child(th.description))
+                          x.child(div().pl(15).text_size(12.8).line_height(1.4).text_color(c.muted).child(displayText(th.description)))
                         )
                     )
                     .when(expanded, x =>
@@ -2039,7 +1675,7 @@ export default class SwarmPanel extends View {
                                 .items_center()
                                 .child(image(memberAvatarPath(m, false)).w(22).h(22).rounded(5).flex_none())
                                 .child(div().text_size(12).font_medium().text_color(c.fg).child(`@${m.name}`))
-                                .child(div().text_size(11).text_color(c.dim).child(m.agent_label))
+                                .child(div().text_size(11).text_color(c.dim).child(displayText(m.agent_label)))
                                 .when(Boolean(m.branch), b =>
                                   b.child(
                                     div()
@@ -2051,7 +1687,7 @@ export default class SwarmPanel extends View {
                                       .text_color(c.muted)
                                       .flex()
                                       .items_center()
-                                      .child(m.branch.split("/").pop())
+                                      .child(displayText(m.branch.split("/").pop()))
                                   )
                                 )
                                 .child(div().flex_1())
@@ -2069,7 +1705,7 @@ export default class SwarmPanel extends View {
                                     .cursor_pointer()
                                     .hover(s => s.bg(c.cardHover).text_color(c.fg))
                                     .on_click((_e, cx) => this.memberAction("handoff", m, cx))
-                                    .child("Handoff")
+                                    .child("交接")
                                 )
                                 .child(
                                   div()
@@ -2089,7 +1725,7 @@ export default class SwarmPanel extends View {
                                       this.tab = "board";
                                       cx.notify();
                                     })
-                                    .child("Posts →")
+                                    .child("帖子 →")
                                 )
                             )
                           )
@@ -2100,15 +1736,15 @@ export default class SwarmPanel extends View {
           )
       )
       // 4. The team Section (Coordinator Queen Bee + Active heterogeneous members)
-      .child(div().pt(8).text_size(13.5).font_semibold().text_color(c.fg).child("The team"))
+      .child(div().pt(8).text_size(13.5).font_semibold().text_color(c.fg).child("团队"))
       .child(
         v_flex()
           .gap(10)
           .children(
             teamList.map(m => {
               const isCoord = m.role === "coordinator";
-              const titleText = isCoord ? "Coordinator" : `@${m.name}`;
-              const subtitle = m.last_summary || m.liveTitle || (isCoord ? sw?.goal || sw?.title : m.brief) || "";
+              const titleText = isCoord ? "协调者" : `@${m.name}`;
+              const subtitle = m.last_summary || (isCoord ? sw?.goal || sw?.title : m.brief) || "";
               return h_flex()
                 .id(`team-card-${m.name}`)
                 .p(12)
@@ -2122,7 +1758,7 @@ export default class SwarmPanel extends View {
                 .hover(s => s.bg(c.cardHover))
                 .on_click((_e, cx) => {
                   if (m.terminal_address && m.lifecycle !== "killed") {
-                    run("terminal.peek", { terminal: m.terminal_address });
+                    this.memberAction("peek", m, cx);
                   } else {
                     this.tab = "members";
                     cx.notify();
@@ -2149,7 +1785,7 @@ export default class SwarmPanel extends View {
                               .bg(c.cardRaised)
                               .items_center()
                               .when(Boolean(m.icon), y => y.child(agentIcon(m, 11, c.muted)))
-                              .child(div().text_size(10.5).text_color(c.muted).child(m.agent_label))
+                              .child(div().text_size(10.5).text_color(c.muted).child(displayText(m.agent_label)))
                           )
                         )
                         .child(div().flex_1())
@@ -2157,7 +1793,7 @@ export default class SwarmPanel extends View {
                           x.child(this.stateBadge(c, m.state, false))
                         )
                     )
-                    .child(div().truncate().text_size(13).text_color(c.muted).child(subtitle))
+                    .child(div().truncate().text_size(13).text_color(c.muted).child(displayText(subtitle)))
                 );
             })
           )
@@ -2241,7 +1877,7 @@ export default class SwarmPanel extends View {
                 .line_height(1.55)
                 .text_color(c.body)
                 .child(
-                  TextView.markdown(`md-${this.selectedSwarmId}-${p.seq}-${index}`, enhanceBoardMarkdown(p.body))
+                  TextView.markdown(`md-${this.selectedSwarmId}-${p.seq}-${index}`, enhanceBoardMarkdown(displayText(p.body)))
                     .raw_html(false)
                     .selectable(true)
                     .scrollable(false)
@@ -2316,7 +1952,7 @@ export default class SwarmPanel extends View {
               .border(1)
               .border_color(hasFilters ? c.blue : c.bg)
               .hover(s => s.bg(c.cardHover))
-              .tooltip("Filter by member or message type")
+              .tooltip("按成员或消息类型筛选")
               .on_click((_e, cx) => {
                 this.showFilterBar = !this.showFilterBar;
                 cx.notify();
@@ -2358,7 +1994,7 @@ export default class SwarmPanel extends View {
                   this.kindFilter = "all";
                   cx.notify();
                 })
-                .child("All")
+                .child("全部")
             )
             .child(
               div()
@@ -2379,7 +2015,7 @@ export default class SwarmPanel extends View {
                   this.kindFilter = this.kindFilter === "done" ? "all" : "done";
                   cx.notify();
                 })
-                .child("[verified]/[done]")
+                .child("验证 / 完成")
             )
             .children(
               members.map(m => {
@@ -2421,7 +2057,7 @@ export default class SwarmPanel extends View {
                 .text_size(11)
                 .text_color(this.follow ? c.blue : c.dim)
                 .on_click((_e, cx) => { this.follow = !this.follow; cx.notify(); })
-                .child(this.follow ? "Follow ●" : "Follow ○")
+                .child(this.follow ? "跟随 ●" : "跟随 ○")
             )
         )
       )
@@ -2443,8 +2079,8 @@ export default class SwarmPanel extends View {
                 .text_color(c.dim)
                 .child(
                   this.searchQuery || this.memberFilter
-                    ? "No matching posts on the board."
-                    : "No board posts yet. Mention @coordinator below to start collaborating."
+                    ? "没有匹配的帖子。"
+                    : "暂无帖子，可在下方公开发帖并 @coordinator。"
                 )
             )
           )
@@ -2517,7 +2153,7 @@ export default class SwarmPanel extends View {
                   .items_center()
                   .justify_center()
                   .cursor_pointer()
-                  .tooltip("Post to shared board & wake @mentioned members")
+                  .tooltip("公开发帖并提醒提及的成员")
                   .on_click((_e, cx) => this.submitBoardPost(cx))
                   .child(svg("mods/swarm/send.svg").size(14))
               )
@@ -2572,7 +2208,7 @@ export default class SwarmPanel extends View {
       })
       .on_click((_e, cx) => {
         if (m.terminal_address && !isKilled) {
-          run("terminal.peek", { terminal: m.terminal_address });
+          this.memberAction("peek", m, cx);
         } else {
           this.memberFilter = m.name;
           this.tab = "board";
@@ -2619,7 +2255,7 @@ export default class SwarmPanel extends View {
                         .text_color(c.blue)
                         .flex()
                         .items_center()
-                        .child(`unread ${m.unread_mentions}`)
+                        .child(`未读 ${m.unread_mentions}`)
                     )
                   )
                   .child(this.stateBadge(c, m.state, false))
@@ -2631,8 +2267,9 @@ export default class SwarmPanel extends View {
                   .text_size(11.5)
                   .text_color(c.dim)
                   .when(Boolean(m.icon), el => el.child(agentIcon(m, 12, c.muted)))
-                  .child(div().child(`${m.agent_label}${m.model ? ` · ${m.model}` : ""}`))
-                  .when(Boolean(m.terminal_address), el => el.child(div().child(`· ${m.terminal_address}`)))
+                  .child(div().child(displayText(`${m.agent_label}${m.model ? ` · ${m.model}` : ""}`)))
+                  .when(m.argv?.some(flag => flag.startsWith("--dangerously-")), el =>
+                    el.child(div().text_color(c.amber).child("完全访问")))
                   .when(m.workspace_mode === "worktree" && Boolean(m.branch), el =>
                     el.child(
                       div()
@@ -2644,7 +2281,7 @@ export default class SwarmPanel extends View {
                         .text_color(c.muted)
                         .truncate()
                         .max_w(150)
-                        .child(`wt:${m.branch.split("/").pop()}`)
+                        .child(`分支 · ${displayText(m.branch.split("/").pop())}`)
                     )
                   )
                   .child(div().flex_1())
@@ -2652,9 +2289,10 @@ export default class SwarmPanel extends View {
               )
           )
       )
-      // Row 2: Latest Summary
-      .when(Boolean(m.last_summary || m.liveTitle), el =>
-        el.child(div().pl(44).truncate().text_size(12.2).text_color(c.muted).child(m.last_summary || m.liveTitle))
+      .when(Boolean(m.delivery_error), el => el.child(div().pl(44).text_size(12).text_color(c.amber)
+        .child("待处理 · " + displayText(m.delivery_error))))
+      .when(Boolean(m.last_summary), el =>
+        el.child(div().pl(44).truncate().text_size(12.2).text_color(c.muted).child(displayText(m.last_summary)))
       )
       // Row 3: Action Chips
       .when(!isKilled && (hovered || m.state === "blocked" || m.state === "stopped"), el =>
@@ -2666,22 +2304,12 @@ export default class SwarmPanel extends View {
             .flex_wrap()
             .when(Boolean(m.terminal_address) && m.state !== "stopped", x =>
               x
-                .child(actionChip(`act-peek-${m.name}`, "Peek", "Floating live terminal preview", (_e, cx) => this.memberAction("peek", m, cx)))
-                .child(actionChip(`act-keep-${m.name}`, m.hasPane ? "Focus" : "Tab", "Keep terminal open as a tab", (_e, cx) => this.memberAction("keep", m, cx)))
-                .child(actionChip(`act-steer-${m.name}`, "Steer", "Send direct off-board terminal message", (_e, cx) => this.memberAction("steer", m, cx)))
+                .child(actionChip(`act-peek-${m.name}`, "预览", "预览成员终端", (_e, cx) => this.memberAction("peek", m, cx)))
+                .child(actionChip(`act-keep-${m.name}`, m.hasPane ? "聚焦" : "接管", "聚焦已有窗格或接管为标签页", (_e, cx) => this.memberAction("keep", m, cx)))
             )
-            .child(actionChip(`act-handoff-${m.name}`, "Handoff Doc", "Open .herdr-swarm/ handoff checkpoint", (_e, cx) => this.memberAction("handoff", m, cx)))
-            .child(actionChip(`act-at-${m.name}`, "@Board", "Mention on shared board", (_e, cx) => this.prefillMention(m.name, cx)))
-            .when(m.agent_key !== "human", x =>
-              x.child(actionChip(`act-switch-${m.name}`, "Switch Engine", "Hot-swap CLI agent (auto-snapshots git checkpoint into handoff doc)", (_e, cx) => this.memberAction("switch", m, cx)))
-            )
-            .child(actionChip(`act-diff-${m.name}`, "Diff", "Inspect workspace git diff", (_e, cx) => this.memberAction("diff", m, cx)))
-            .when(m.state === "stopped" && m.agent_key !== "human", x =>
-              x.child(actionChip(`act-revive-${m.name}`, "Revive", "Respawn in same worktree with handoff doc", (_e, cx) => this.memberAction("revive", m, cx)))
-            )
-            .when(m.role !== "coordinator", x =>
-              x.child(actionChip(`act-kill-${m.name}`, "Retire", "End terminal & clean worktree if clean", (_e, cx) => this.memberAction("kill", m, cx), true))
-            )
+            .child(actionChip(`act-handoff-${m.name}`, "交接文档", "查看交接记录", (_e, cx) => this.memberAction("handoff", m, cx)))
+            .child(actionChip(`act-at-${m.name}`, "公开提及", "在公开看板提及", (_e, cx) => this.prefillMention(m.name, cx)))
+            .child(actionChip(`act-diff-${m.name}`, "Diff", "查看工作区差异", (_e, cx) => this.memberAction("diff", m, cx)))
         )
       );
   }
@@ -2691,8 +2319,7 @@ export default class SwarmPanel extends View {
     const active = members.filter(m => m.role !== "coordinator" && m.lifecycle !== "killed" && (m.state === "working" || m.state === "blocked"));
     const standing = members.filter(m => m.role !== "coordinator" && m.lifecycle !== "killed" && m.state === "waiting");
     const retired = members.filter(m => m.lifecycle === "killed" || (m.role !== "coordinator" && m.state === "stopped"));
-    const sw = this.detail?.swarm;
-    const hasVerifier = members.some(m => m.role === "verifier" && m.lifecycle !== "killed");
+    const unknown = members.filter(m => !coord.includes(m) && !active.includes(m) && !standing.includes(m) && !retired.includes(m));
 
     const groupTitle = (label, count) =>
       h_flex()
@@ -2716,91 +2343,12 @@ export default class SwarmPanel extends View {
       .gap(8)
       .bg(c.bg)
       .overflow_y_scrollbar()
-      // Quick actions row
-      .child(
-        h_flex()
-          .gap(7)
-          .flex_wrap()
-          .child(
-            div()
-              .id("quick-add-worker")
-              .px(10)
-              .h(27)
-              .rounded(7)
-              .bg(c.card)
-              .border(1)
-              .border_color(c.border)
-              .text_size(12)
-              .text_color(c.fg)
-              .flex()
-              .items_center()
-              .cursor_pointer()
-              .hover(s => s.bg(c.cardHover))
-              .on_click((_e, cx) => this.openAddMemberDrawer("worker", cx))
-              .child("+ Add Worker")
-          )
-          .when(!hasVerifier, el =>
-            el.child(
-              div()
-                .id("quick-add-verifier")
-                .px(10)
-                .h(27)
-                .rounded(7)
-                .bg(c.card)
-                .border(1)
-                .border_color(c.border)
-                .text_size(12)
-                .text_color(c.blue)
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .hover(s => s.bg(c.cardHover))
-                .on_click((_e, cx) => this.openAddMemberDrawer("verifier", cx))
-                .child("+ Add @verifier")
-            )
-          )
-          .child(
-            div()
-              .id("quick-open-docs")
-              .px(10)
-              .h(27)
-              .rounded(7)
-              .bg(c.card)
-              .border(1)
-              .border_color(c.border)
-              .text_size(12)
-              .text_color(c.muted)
-              .flex()
-              .items_center()
-              .cursor_pointer()
-              .hover(s => s.bg(c.cardHover).text_color(c.fg))
-              .on_click((_e, cx) => this.openDocsDrawer("CONTEXT.md", cx))
-              .child("Worktree Docs")
-          )
-          .when(Boolean(sw) && sw.status === "active", el =>
-            el.child(
-              div()
-                .id("quick-complete-swarm")
-                .px(10)
-                .h(27)
-                .rounded(7)
-                .bg(c.bg)
-                .border(1)
-                .border_color(c.border)
-                .text_size(12)
-                .text_color(c.green)
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .hover(s => s.bg(c.greenSoft))
-                .on_click((_e, cx) => this.setSwarmStatus("completed", cx))
-                .child("Mark Complete")
-            )
-          )
-      )
-      .when(coord.length > 0, el => el.child(groupTitle("Coordinator", coord.length)).children(coord.map(m => this.renderMemberCard(c, m))))
-      .when(active.length > 0, el => el.child(groupTitle("Active", active.length)).children(active.map(m => this.renderMemberCard(c, m))))
-      .when(standing.length > 0, el => el.child(groupTitle("Standing by (Zero-Token Idle)", standing.length)).children(standing.map(m => this.renderMemberCard(c, m))))
+      .child(div().text_size(12).text_color(c.muted).child(CONTROL_HINT))
+      .when(!members.length, el => el.child(div().child("暂无成员")))
+      .when(unknown.length > 0, el => el.child(groupTitle("状态未知", unknown.length)).children(unknown.map(m => this.renderMemberCard(c, m))))
+      .when(coord.length > 0, el => el.child(groupTitle("协调者", coord.length)).children(coord.map(m => this.renderMemberCard(c, m))))
+      .when(active.length > 0, el => el.child(groupTitle("进行中", active.length)).children(active.map(m => this.renderMemberCard(c, m))))
+      .when(standing.length > 0, el => el.child(groupTitle("待命", standing.length)).children(standing.map(m => this.renderMemberCard(c, m))))
       .when(retired.length > 0, el =>
         el
           .child(
@@ -2815,7 +2363,7 @@ export default class SwarmPanel extends View {
               .text_color(c.dim)
               .cursor_pointer()
               .on_click((_e, cx) => { this.foldedRetired = !this.foldedRetired; cx.notify(); })
-              .child(`Stopped / Retired ${this.foldedRetired ? "▸" : "▾"}`)
+              .child(`已停止 / 已退出 ${this.foldedRetired ? "▸" : "▾"}`)
               .child(String(retired.length))
           )
           .when(!this.foldedRetired, x => x.children(retired.map(m => this.renderMemberCard(c, m))))
@@ -2866,13 +2414,13 @@ export default class SwarmPanel extends View {
           .flex_none()
           .items_center()
           .child(
-            ctrlIconBtn("rp-first", "mods/swarm/skip-start.svg", "Jump to post #1", (_e, cx) => {
+            ctrlIconBtn("rp-first", "mods/swarm/skip-start.svg", "跳到首帖", (_e, cx) => {
               this.stopPlayback();
               this.setReplaySeq(maxSeq ? 1 : null, cx);
             })
           )
           .child(
-            ctrlIconBtn("rp-prev", "mods/swarm/chev-left.svg", "Previous post", (_e, cx) => {
+            ctrlIconBtn("rp-prev", "mods/swarm/chev-left.svg", "上一帖", (_e, cx) => {
               this.stopPlayback();
               this.setReplaySeq(Math.max(1, curSeq - 1), cx);
             })
@@ -2881,13 +2429,13 @@ export default class SwarmPanel extends View {
             ctrlIconBtn(
               "rp-play",
               this.replayPlaying ? "mods/swarm/pause.svg" : "mods/swarm/play.svg",
-              this.replayPlaying ? "Pause replay (Space)" : "Play timeline replay (Space)",
+              this.replayPlaying ? "暂停回放（空格）" : "开始回放（空格）",
               (_e, cx) => this.togglePlayback(cx),
               true
             )
           )
           .child(
-            ctrlIconBtn("rp-next", "mods/swarm/chev-right.svg", "Next post", (_e, cx) => {
+            ctrlIconBtn("rp-next", "mods/swarm/chev-right.svg", "下一帖", (_e, cx) => {
               this.stopPlayback();
               const next = curSeq + 1;
               this.setReplaySeq(next >= maxSeq ? null : next, cx);
@@ -2942,7 +2490,7 @@ export default class SwarmPanel extends View {
                 this.setReplaySeq(null, cx);
               })
               .child(div().size(7).rounded(4).bg(isLive ? c.green : c.dim))
-              .child(div().text_size(12.5).text_color(isLive ? c.fg : c.muted).child(isLive ? "Live" : `#${curSeq}`))
+              .child(div().text_size(12.5).text_color(isLive ? c.fg : c.muted).child(isLive ? "实时" : `#${curSeq}`))
           )
       )
       // Row 2: Stats ("122 posts over 24h 59m") + Segmented Hive/Mentions Toggle + Pacing + Speed
@@ -2964,7 +2512,7 @@ export default class SwarmPanel extends View {
                   .text_size(13)
                   .font_semibold()
                   .text_color(c.fg)
-                  .child(isLive ? `${maxSeq} posts` : `${curSeq} / ${maxSeq} posts`)
+                  .child(isLive ? `${maxSeq} 帖` : `${curSeq} / ${maxSeq} 帖`)
               )
               .child(div().truncate().text_size(12.5).text_color(c.dim).child(formatDurationSpan(allPosts)))
           )
@@ -2991,7 +2539,7 @@ export default class SwarmPanel extends View {
                   .font_medium()
                   .text_color(this.graphMode === "hive" ? c.fg : c.muted)
                   .on_click((_e, cx) => { this.graphMode = "hive"; cx.notify(); })
-                  .child("Hive")
+                  .child("蜂巢")
               )
               .child(
                 div()
@@ -3007,7 +2555,7 @@ export default class SwarmPanel extends View {
                   .font_medium()
                   .text_color(this.graphMode === "mentions" ? c.fg : c.muted)
                   .on_click((_e, cx) => { this.graphMode = "mentions"; cx.notify(); })
-                  .child("Mentions")
+                  .child("提及")
               )
           )
           // Pacing selector
@@ -3027,7 +2575,7 @@ export default class SwarmPanel extends View {
                   this.replayPacing = this.replayPacing === "even" ? "realtime" : "even";
                   cx.notify();
                 })
-                .child(div().text_size(12).text_color(c.muted).child(this.replayPacing === "even" ? "Even pacing" : "Real time"))
+                .child(div().text_size(12).text_color(c.muted).child(this.replayPacing === "even" ? "匀速" : "原速"))
                 .child(svg("mods/swarm/chev-down.svg").size(11).text_color(c.dim))
             )
           )
@@ -3084,14 +2632,14 @@ export default class SwarmPanel extends View {
               .gap(7)
               .items_center()
               .child(div().w(16).h(2).rounded(1).bg(c.green))
-              .child(div().text_size(12).text_color(c.muted).child("Tasks done"))
+              .child(div().text_size(12).text_color(c.muted).child("已完成任务"))
           )
           .child(
             h_flex()
               .gap(7)
               .items_center()
               .child(div().w(16).h(2).rounded(1).bg(c.blue))
-              .child(div().text_size(12).text_color(c.muted).child("Message just sent"))
+              .child(div().text_size(12).text_color(c.muted).child("刚发出消息"))
           )
           .child(
             h_flex()
@@ -3105,7 +2653,7 @@ export default class SwarmPanel extends View {
                   .child(div().w(4).h(2).bg(c.amber))
                   .child(div().text_size(9).text_color(c.amber).child("▶"))
               )
-              .child(div().text_size(12).text_color(c.muted).child("Waiting on"))
+              .child(div().text_size(12).text_color(c.muted).child("等待回复"))
           )
       );
   }
@@ -3278,13 +2826,13 @@ export default class SwarmPanel extends View {
               .text_size(compactHex ? 11.5 : 13.5)
               .font_semibold()
               .text_color(c.fg)
-              .child("Coordinator")
+              .child("协调者")
           )
           .child(
             div()
               .text_size(compactHex ? 10 : 12)
               .text_color(c.muted)
-              .child(`${doneTotal} of ${taskTotal} done`)
+              .child(`${doneTotal} / ${taskTotal} 已完成`)
           );
       }
 
@@ -3345,7 +2893,7 @@ export default class SwarmPanel extends View {
                 .font_semibold()
                 .line_height(1.2)
                 .text_color(c.fg)
-                .child(truncateText(th.title, compactHex ? 16 : 26))
+                .child(truncateText(displayText(th.title), compactHex ? 16 : 26))
             )
             .child(
               div()
@@ -3481,7 +3029,7 @@ export default class SwarmPanel extends View {
         .justify_center()
         .gap(3)
         .cursor_pointer()
-        .tooltip(`@${name} (${m.agent_label}) · sent ${sentCount.get(name) ?? 0} · recv ${recvCount.get(name) ?? 0}`)
+        .tooltip(`@${name} (${m.agent_label}) · 发送 ${sentCount.get(name) ?? 0} · 接收 ${recvCount.get(name) ?? 0}`)
         .on_click((_e, cx) => {
           this.memberFilter = name;
           this.tab = "board";
@@ -3578,8 +3126,8 @@ export default class SwarmPanel extends View {
           v_flex()
             .flex_1()
             .min_w(0)
-            .child(div().truncate().text_size(12.5).font_semibold().text_color(c.fg).child(`${selectedThread.title} (${selectedThread.done_count}/${selectedThread.total_count})`))
-            .child(div().truncate().text_size(11.5).text_color(c.muted).child((selectedThread.members || []).map(n => `@${n}`).join(", ") || selectedThread.description))
+            .child(div().truncate().text_size(12.5).font_semibold().text_color(c.fg).child(`${displayText(selectedThread.title)} (${selectedThread.done_count}/${selectedThread.total_count})`))
+            .child(div().truncate().text_size(11.5).text_color(c.muted).child((selectedThread.members || []).map(n => `@${n}`).join(", ") || displayText(selectedThread.description)))
         )
         .when(Boolean(firstMember), el =>
           el.child(
@@ -3601,7 +3149,7 @@ export default class SwarmPanel extends View {
                 this.tab = "board";
                 cx.notify();
               })
-              .child("Filter Board")
+              .child("筛选看板")
           )
         )
         .child(
@@ -3631,8 +3179,8 @@ export default class SwarmPanel extends View {
           v_flex()
             .flex_1()
             .min_w(0)
-            .child(div().text_size(12.5).font_semibold().text_color(c.fg).child(`Coordinator (${coord?.agent_label || "Human"})`))
-            .child(div().truncate().text_size(11.5).text_color(c.muted).child(coord?.last_summary || this.detail?.swarm?.goal || ""))
+            .child(div().text_size(12.5).font_semibold().text_color(c.fg).child(`协调者 (${coord?.agent_label || "人工"})`))
+            .child(div().truncate().text_size(11.5).text_color(c.muted).child(displayText(coord?.last_summary || this.detail?.swarm?.goal)))
         )
         .when(Boolean(coord?.terminal_address), el =>
           el.child(
@@ -3649,8 +3197,8 @@ export default class SwarmPanel extends View {
               .flex()
               .items_center()
               .cursor_pointer()
-              .on_click(() => run("terminal.peek", { terminal: coord.terminal_address }))
-              .child("Peek")
+              .on_click((_e, cx) => this.memberAction("peek", coord, cx))
+              .child("预览")
           )
         )
         .child(
@@ -3676,22 +3224,22 @@ export default class SwarmPanel extends View {
         .border_color(c.borderSubtle)
         .child(div().text_size(11.5).font_semibold().text_color(c.blue).child(`#${latestPost.seq}`))
         .child(div().text_size(12).font_semibold().text_color(c.fg).child(`@${latestPost.sender}`))
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(c.muted).child(latestPost.body.replace(/\s+/g, " ")));
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(c.muted).child(displayText(latestPost.body).replace(/\s+/g, " ")));
     }
     return div();
   }
 
   // ---------------------------------------------------------------------------
-  // Drawers: Worktree Docs (.herdr-swarm/), New Swarm, Add Member, Steer, Switch Engine, Diff
+  // Read-only documentation and Diff
   // ---------------------------------------------------------------------------
 
   renderDocsDrawer(c) {
     const docs = this.detail?.docs || {};
     const handoffs = docs.handoffs || [];
     const tabs = [
-      { id: "CONTEXT.md", label: "CONTEXT.md", body: docs.context_md || "(No CONTEXT.md yet)" },
-      { id: "DECISIONS.md", label: "DECISIONS.md", body: docs.decisions_md || "(No DECISIONS.md yet)" },
-      { id: "INDEX.md", label: "INDEX.md", body: docs.index_md || "(No INDEX.md yet)" },
+      { id: "CONTEXT.md", label: "CONTEXT.md", body: docs.context_md || "暂无上下文" },
+      { id: "DECISIONS.md", label: "DECISIONS.md", body: docs.decisions_md || "暂无决策" },
+      { id: "INDEX.md", label: "INDEX.md", body: docs.index_md || "暂无索引" },
       ...handoffs.map(h => ({
         id: h.filename,
         label: `@${h.member}`,
@@ -3718,8 +3266,8 @@ export default class SwarmPanel extends View {
               .flex_1()
               .min_w(0)
               .gap(2)
-              .child(div().font_semibold().text_size(13.5).text_color(c.fg).child("Worktree Context & Handoffs (.herdr-swarm/)"))
-              .child(div().truncate().text_size(11).text_color(c.dim).child("Mirrored across all Herdr worktrees (git info/exclude clean) · KV-cache-friendly progressive handoff"))
+              .child(div().font_semibold().text_size(13.5).text_color(c.fg).child("工作区文档与交接"))
+              .child(div().truncate().text_size(11).text_color(c.dim).child("只读 · 更新请使用当前 homeManager 主控 Skill"))
           )
           .child(
             div()
@@ -3734,7 +3282,7 @@ export default class SwarmPanel extends View {
               .items_center()
               .cursor_pointer()
               .on_click((_e, cx) => { this.drawer = null; cx.notify(); })
-              .child("Back")
+              .child("返回")
           )
       )
       .child(
@@ -3783,374 +3331,11 @@ export default class SwarmPanel extends View {
               .line_height(1.55)
               .text_color(c.body)
               .child(
-                TextView.markdown(`doc-md-${this.selectedSwarmId}-${current.id}`, current.body)
+                TextView.markdown(`doc-md-${this.selectedSwarmId}-${current.id}`, displayText(current.body))
                   .raw_html(false)
                   .selectable(true)
                   .scrollable(false)
               )
-          )
-      )
-      .when(current.id !== "INDEX.md", el =>
-        el.child(
-          h_flex()
-            .px(14)
-            .py(10)
-            .gap(8)
-            .flex_none()
-            .bg(c.card)
-            .border_t(1)
-            .border_color(c.borderSubtle)
-            .child(
-              Input.new(this.docAppendInput)
-                .flex_1()
-                .h(32)
-                .px(10)
-                .items_center()
-                .rounded(7)
-                .border(1)
-                .border_color(c.border)
-                .bg(c.inputBg)
-                .text_size(12.5)
-                .text_color(c.fg)
-            )
-            .child(
-              div()
-                .id("btn-append-doc")
-                .px(12)
-                .h(32)
-                .rounded(7)
-                .bg(c.solid)
-                .text_color(c.solidFg)
-                .text_size(12)
-                .font_medium()
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .on_click((_e, cx) => this.submitDocAppend(cx))
-                .child(current.id === "DECISIONS.md" ? "+ Decision" : "+ Append")
-            )
-        )
-      );
-  }
-
-  renderAgentGrid(c, selectedKey, onPick, prefix) {
-    return h_flex()
-      .gap(6)
-      .flex_wrap()
-      .children(
-        this.knownAgents.map(ag => {
-          const on = selectedKey === ag.key;
-          return h_flex()
-            .id(`${prefix}-${ag.key}`)
-            .h(29)
-            .px(9)
-            .gap(6)
-            .rounded(7)
-            .items_center()
-            .cursor_pointer()
-            .border(1)
-            .border_color(on ? c.blue : c.border)
-            .bg(on ? c.blueSoft : c.card)
-            .when(!ag.installed && !on, el => el.opacity(0.55))
-            .hover(s => s.bg(c.cardHover).opacity(1))
-            .on_click((_e, cx) => onPick(ag.key, cx))
-            .when(Boolean(ag.icon), el => el.child(agentIcon(ag, 13, on ? c.fg : c.muted)))
-            .child(div().text_size(12).text_color(on ? c.fg : c.muted).child(ag.label))
-            .when(!ag.installed, el => el.child(div().text_size(10).text_color(c.dim).child("not found")));
-        })
-      );
-  }
-
-  renderNewSwarmDrawer(c) {
-    const space = spaces().find(s => s.active);
-    const spaceAgents = liveAgents().filter(a => a.space === space?.id);
-    const modeChip = (id, label) => {
-      const on = this.coordMode === id;
-      return div()
-        .id(`coord-mode-${id}`)
-        .px(10)
-        .h(26)
-        .rounded(7)
-        .border(1)
-        .border_color(on ? c.blue : c.border)
-        .bg(on ? c.blueSoft : c.card)
-        .text_size(12)
-        .text_color(on ? c.fg : c.muted)
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .on_click((_e, cx) => { this.coordMode = id; cx.notify(); })
-        .child(label);
-    };
-
-    return v_flex()
-      .id("drawer-new-swarm")
-      .flex_1()
-      .min_h(0)
-      .p(16)
-      .gap(11)
-      .overflow_y_scrollbar()
-      .bg(c.bg)
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .child(div().font_semibold().text_size(14).text_color(c.fg).child("Create Heterogeneous Swarm"))
-          .child(
-            div()
-              .id("cancel-new-swarm")
-              .text_size(12)
-              .text_color(c.muted)
-              .cursor_pointer()
-              .hover(s => s.text_color(c.fg))
-              .on_click((_e, cx) => { this.drawer = null; cx.notify(); })
-              .child("Back")
-          )
-      )
-      .child(div().text_size(12).text_color(c.dim).child("Coordinate Claude Code, Codex, Pi, Antigravity & Grok across Herdr git worktrees with .herdr-swarm/ doc handoffs."))
-      .child(
-        Input.new(this.swarmTitleInput)
-          .h(34)
-          .px(10)
-          .items_center()
-          .rounded(7)
-          .border(1)
-          .border_color(c.border)
-          .bg(c.inputBg)
-          .text_color(c.fg)
-      )
-      .child(
-        Textarea.new(this.swarmGoalInput)
-          .h(92)
-          .p(10)
-          .rounded(7)
-          .border(1)
-          .border_color(c.border)
-          .bg(c.inputBg)
-          .text_color(c.fg)
-      )
-      .child(div().text_size(11.5).font_medium().text_color(c.dim).child("Coordinator"))
-      .child(
-        h_flex()
-          .gap(6)
-          .flex_wrap()
-          .when(spaceAgents.length > 0, el => el.child(modeChip("existing", "Bind Current Space Agent")))
-          .child(modeChip("spawn", "Spawn Coordinator"))
-          .child(modeChip("human", "Manual Orchestration"))
-      )
-      .when(this.coordMode === "existing" && spaceAgents.length > 0, el =>
-        el.child(
-          v_flex()
-            .gap(5)
-            .children(
-              spaceAgents.map(a => {
-                const on = this.coordAddress === a.address;
-                return h_flex()
-                  .id(`pick-existing-${a.address}`)
-                  .h(30)
-                  .px(10)
-                  .gap(8)
-                  .rounded(7)
-                  .items_center()
-                  .cursor_pointer()
-                  .border(1)
-                  .border_color(on ? c.blue : c.border)
-                  .bg(on ? c.blueSoft : c.card)
-                  .on_click((_e, cx) => { this.coordAddress = a.address; cx.notify(); })
-                  .when(Boolean(a.program?.icon), x => x.child(agentIcon(a.program, 14, c.fg)))
-                  .child(div().flex_1().truncate().text_size(12.5).text_color(c.fg).child(`${a.program?.name || a.app || "Agent"} · ${a.address}`))
-                  .child(div().text_size(11).text_color(c.dim).child(a.status));
-              })
-            )
-        )
-      )
-      .when(this.coordMode === "spawn", el =>
-        el.child(this.renderAgentGrid(c, this.coordAgent, (key, cx) => { this.coordAgent = key; cx.notify(); }, "coord-ag"))
-      )
-      .child(
-        h_flex()
-          .pt(6)
-          .justify_end()
-          .child(
-            div()
-              .id("btn-create-swarm")
-              .px(16)
-              .h(34)
-              .rounded(8)
-              .bg(c.solid)
-              .text_color(c.solidFg)
-              .text_size(12.5)
-              .font_semibold()
-              .flex()
-              .items_center()
-              .cursor_pointer()
-              .on_click((_e, cx) => this.submitCreateSwarm(cx))
-              .child(this.busy ? "Creating…" : "Create Swarm")
-          )
-      );
-  }
-
-  renderAddMemberDrawer(c) {
-    const chip = (id, label, on, onClick) =>
-      div()
-        .id(id)
-        .px(10)
-        .h(26)
-        .rounded(7)
-        .border(1)
-        .border_color(on ? c.blue : c.border)
-        .bg(on ? c.blueSoft : c.card)
-        .text_size(12)
-        .text_color(on ? c.fg : c.muted)
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .on_click(onClick)
-        .child(label);
-
-    return v_flex()
-      .id("drawer-add-member")
-      .flex_1()
-      .min_h(0)
-      .p(16)
-      .gap(10)
-      .overflow_y_scrollbar()
-      .bg(c.bg)
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .child(div().font_semibold().text_size(14).text_color(c.fg).child("Spawn Heterogeneous Member"))
-          .child(
-            div()
-              .id("cancel-add-member")
-              .text_size(12)
-              .text_color(c.muted)
-              .cursor_pointer()
-              .hover(s => s.text_color(c.fg))
-              .on_click((_e, cx) => { this.drawer = null; cx.notify(); })
-              .child("Back")
-          )
-      )
-      .child(div().text_size(11.5).font_medium().text_color(c.dim).child("1. Role"))
-      .child(
-        h_flex()
-          .gap(6)
-          .flex_wrap()
-          .child(chip("role-worker", "Worker", this.newMemberRole === "worker", (_e, cx) => {
-            this.newMemberRole = "worker";
-            this.newMemberWorkspace = "worktree";
-            cx.notify();
-          }))
-          .child(chip("role-verifier", "Verifier", this.newMemberRole === "verifier", (_e, cx) => {
-            this.newMemberRole = "verifier";
-            if (!this.memberNameInput.value().trim()) this.memberNameInput.set_value("verifier");
-            this.newMemberWorkspace = "inherit";
-            cx.notify();
-          }))
-          .child(chip("role-monitor", "Monitor", this.newMemberRole === "monitor", (_e, cx) => {
-            this.newMemberRole = "monitor";
-            if (!this.memberNameInput.value().trim()) this.memberNameInput.set_value("monitor");
-            this.newMemberWorkspace = "inherit";
-            cx.notify();
-          }))
-      )
-      .child(div().text_size(11.5).font_medium().text_color(c.dim).child("2. CLI Agent Engine"))
-      .child(
-        this.renderAgentGrid(c, this.newMemberAgent, (key, cx) => {
-          this.newMemberAgent = key;
-          cx.notify();
-        }, "mem-ag")
-      )
-      .child(
-        h_flex()
-          .gap(8)
-          .child(
-            Input.new(this.memberNameInput)
-              .flex_1()
-              .h(32)
-              .px(10)
-              .items_center()
-              .rounded(7)
-              .border(1)
-              .border_color(c.border)
-              .bg(c.inputBg)
-              .text_color(c.fg)
-          )
-          .child(
-            h_flex()
-              .gap(4)
-              .items_center()
-              .children([1, 2, 3, 4].map(n =>
-                chip(`cnt-${n}`, `${n}×`, this.newMemberCount === n, (_e, cx) => {
-                  this.newMemberCount = n; cx.notify();
-                })
-              ))
-          )
-      )
-      .child(div().text_size(11.5).font_medium().text_color(c.dim).child("3. Workspace & Thread Group"))
-      .child(
-        h_flex()
-          .gap(6)
-          .flex_wrap()
-          .child(chip("ws-worktree", "worktree · Isolated Git Branch + .herdr-swarm/", this.newMemberWorkspace === "worktree", (_e, cx) => {
-            this.newMemberWorkspace = "worktree"; cx.notify();
-          }))
-          .child(chip("ws-inherit", "inherit · Shared Repo", this.newMemberWorkspace === "inherit", (_e, cx) => {
-            this.newMemberWorkspace = "inherit"; cx.notify();
-          }))
-      )
-      .child(
-        Input.new(this.memberThreadInput)
-          .h(32)
-          .px(10)
-          .items_center()
-          .rounded(7)
-          .border(1)
-          .border_color(c.border)
-          .bg(c.inputBg)
-          .text_color(c.fg)
-      )
-      .child(
-        Input.new(this.memberModelInput)
-          .h(32)
-          .px(10)
-          .items_center()
-          .rounded(7)
-          .border(1)
-          .border_color(c.border)
-          .bg(c.inputBg)
-          .text_color(c.fg)
-      )
-      .child(
-        Textarea.new(this.memberBriefInput)
-          .h(92)
-          .p(10)
-          .rounded(7)
-          .border(1)
-          .border_color(c.border)
-          .bg(c.inputBg)
-          .text_color(c.fg)
-      )
-      .child(
-        h_flex()
-          .pt(4)
-          .justify_end()
-          .child(
-            div()
-              .id("btn-spawn-member")
-              .px(16)
-              .h(34)
-              .rounded(8)
-              .bg(c.solid)
-              .text_color(c.solidFg)
-              .text_size(12.5)
-              .font_semibold()
-              .flex()
-              .items_center()
-              .cursor_pointer()
-              .on_click((_e, cx) => this.submitAddMember(cx))
-              .child(this.busy ? "Spawning…" : "Spawn & Post Brief")
           )
       );
   }
@@ -4158,8 +3343,8 @@ export default class SwarmPanel extends View {
   renderDiffDrawer(c) {
     const d = this.diffSnapshot;
     const md = d
-      ? `### @${d.name} Workspace Changes\n- **Directory**: \`${d.cwd}\`${d.branch ? `\n- **Branch**: \`${d.branch}\`` : ""}\n\n\`\`\`text\n${d.status || "(working tree clean)"}\n\`\`\`\n\n\`\`\`diff\n${d.diff || "(no uncommitted diff)"}\n\`\`\``
-      : "No diff available.";
+      ? displayText(`\`\`\`text\n${d.status || "工作区干净"}\n\`\`\`\n\n\`\`\`diff\n${d.diff || "暂无差异"}\n\`\`\``)
+      : "暂无差异";
     return v_flex()
       .id("drawer-diff")
       .flex_1()
@@ -4181,190 +3366,25 @@ export default class SwarmPanel extends View {
               .cursor_pointer()
               .hover(s => s.text_color(c.fg))
               .on_click((_e, cx) => { this.drawer = null; cx.notify(); })
-              .child("Back")
+              .child("返回")
           )
       )
       .child(
         div()
           .text_size(12.8)
           .text_color(c.body)
-          .child(TextView.markdown("swarm-diff-view", md).raw_html(false).selectable(true).scrollable(false))
-      );
-  }
-
-  renderSteerDrawer(c) {
-    return v_flex()
-      .id("drawer-steer")
-      .px(16)
-      .py(12)
-      .gap(8)
-      .flex_none()
-      .bg(c.card)
-      .border_b(1)
-      .border_color(c.border)
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .child(div().text_size(12.5).font_semibold().text_color(c.fg).child(`Direct Message @${this.steerTarget} (off-board)`))
-          .child(
-            div()
-              .id("close-steer")
-              .text_size(11.5)
-              .text_color(c.muted)
-              .cursor_pointer()
-              .on_click((_e, cx) => { this.drawer = null; cx.notify(); })
-              .child("Cancel")
-          )
-      )
-      .child(
-        h_flex()
-          .gap(8)
-          .child(
-            Input.new(this.steerInput)
-              .flex_1()
-              .h(32)
-              .px(10)
-              .items_center()
-              .rounded(7)
-              .border(1)
-              .border_color(c.blue)
-              .bg(c.inputBg)
-              .text_color(c.fg)
-          )
-          .child(
-            div()
-              .id("btn-send-steer")
-              .px(13)
-              .h(32)
-              .rounded(7)
-              .bg(c.solid)
-              .text_color(c.solidFg)
-              .text_size(12)
-              .font_medium()
-              .flex()
-              .items_center()
-              .cursor_pointer()
-              .on_click((_e, cx) => this.submitSteer(cx))
-              .child("Send")
-          )
-      );
-  }
-
-  renderSwitchDrawer(c) {
-    return v_flex()
-      .id("drawer-switch")
-      .px(16)
-      .py(12)
-      .gap(9)
-      .flex_none()
-      .bg(c.card)
-      .border_b(1)
-      .border_color(c.border)
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .child(
-            v_flex()
-              .gap(2)
-              .child(div().text_size(12.5).font_semibold().text_color(c.fg).child(`Hot-Swap @${this.switchTarget} Agent Engine`))
-              .child(div().text_size(11).text_color(c.dim).child("Snapshots git status/diff into .herdr-swarm/handoffs/ and boots replacement in the same worktree."))
-          )
-          .child(
-            div()
-              .id("close-switch")
-              .text_size(11.5)
-              .text_color(c.muted)
-              .cursor_pointer()
-              .on_click((_e, cx) => { this.drawer = null; cx.notify(); })
-              .child("Cancel")
-          )
-      )
-      .child(
-        this.renderAgentGrid(c, this.switchAgent, (key, cx) => {
-          this.switchAgent = key;
-          cx.notify();
-        }, "sw-ag")
-      )
-      .child(
-        h_flex()
-          .gap(8)
-          .child(
-            Input.new(this.switchModelInput)
-              .flex_1()
-              .h(32)
-              .px(10)
-              .items_center()
-              .rounded(7)
-              .border(1)
-              .border_color(c.border)
-              .bg(c.inputBg)
-              .text_color(c.fg)
-          )
-          .child(
-            div()
-              .id("btn-confirm-switch")
-              .px(14)
-              .h(32)
-              .rounded(7)
-              .bg(c.solid)
-              .text_color(c.solidFg)
-              .text_size(12)
-              .font_semibold()
-              .flex()
-              .items_center()
-              .cursor_pointer()
-              .on_click((_e, cx) => this.submitSwitchEngine(cx))
-              .child(this.busy ? "Switching…" : "Switch Now")
-          )
+          .child(TextView.markdown(`swarm-diff-${this.selectedSwarmId}-${d?.name}`, md).raw_html(false).selectable(true).scrollable(false))
       );
   }
 
   renderEmptyState(c) {
-    return v_flex()
-      .flex_1()
-      .min_h(0)
-      .p(24)
-      .gap(14)
-      .items_center()
-      .justify_center()
-      .bg(c.bg)
-      .child(image("mods/swarm/avatar-queen.svg").w(60).h(60).rounded(14))
-      .child(div().font_semibold().text_size(15.5).text_color(c.fg).child("No active swarm in this space"))
-      .child(
-        div()
-          .max_w(340)
-          .text_center()
-          .text_size(12.5)
-          .line_height(1.5)
-          .text_color(c.muted)
-          .child("Orchestrate heterogeneous CLI agents (Claude Code, Codex, Pi, Antigravity, Grok) across isolated Herdr worktrees with Markdown handoffs and a live honeycomb graph.")
-      )
-      .child(
-        div()
-          .id("empty-create-swarm")
-          .px(18)
-          .h(35)
-          .rounded(8)
-          .bg(c.solid)
-          .text_color(c.solidFg)
-          .text_size(13)
-          .font_semibold()
-          .flex()
-          .items_center()
-          .cursor_pointer()
-          .on_click((_e, cx) => this.openNewSwarmDrawer(cx))
-          .child("+ New Heterogeneous Swarm")
-      )
-      .child(
-        div()
-          .max_w(340)
-          .text_center()
-          .text_size(11.5)
-          .text_color(c.dim)
-          .child("Or invoke /herdr-swarm inside any agent terminal.")
-      );
+    return v_flex().id("empty-swarm").flex_1().p(24).gap(12).justify_center().items_center()
+      .child(image("mods/swarm/bee-queen.svg").size(58))
+      .child(div().font_semibold().text_color(c.fg).child(this.busy ? "正在读取协作群…" : this.selectedSwarmId ? "当前群不可用" : "暂无协作群"))
+      .child(div().text_color(c.muted).child(CONTROL_HINT))
+      .when(this.workspaces.length > 0, el => el.child(div().text_color(c.muted)
+        .child("可用项目 · " + this.workspaces.map(w => displayText(w.id)).join("、"))))
+      .child(this.ghostBtn(c, "empty-refresh", "刷新", "重新读取已有群", (_e, cx) => this.refresh(cx)));
   }
 
   render() {
@@ -4374,7 +3394,7 @@ export default class SwarmPanel extends View {
     const posts = this.filteredPosts();
     const hasSwarm = Boolean(this.detail?.swarm);
     const blockedBanner = hasSwarm ? this.renderBlockedBanner(c, members) : null;
-    const fullDrawer = ["new-swarm", "add-member", "diff", "docs"].includes(this.drawer);
+    const fullDrawer = hasSwarm && ["diff", "docs"].includes(this.drawer);
 
     return v_flex()
       .id("swarm-root")
@@ -4416,34 +3436,9 @@ export default class SwarmPanel extends View {
             )
         )
       )
-      .when(Boolean(this.notice) && !this.error, el =>
-        el.child(
-          h_flex()
-            .px(16)
-            .py(6)
-            .bg(c.blueSoft)
-            .border_b(1)
-            .border_color(c.borderSubtle)
-            .text_size(12)
-            .text_color(c.fg)
-            .child(div().flex_1().truncate().child(this.notice))
-            .child(
-              div()
-                .id("dismiss-notice")
-                .text_color(c.dim)
-                .cursor_pointer()
-                .on_click((_e, cx) => { this.notice = ""; cx.notify(); })
-                .child("✕")
-            )
-        )
-      )
       .when(Boolean(blockedBanner), el => el.child(blockedBanner))
-      .when(this.drawer === "steer", el => el.child(this.renderSteerDrawer(c)))
-      .when(this.drawer === "switch", el => el.child(this.renderSwitchDrawer(c)))
       .when(this.drawer === "diff", el => el.child(this.renderDiffDrawer(c)))
       .when(this.drawer === "docs" && hasSwarm, el => el.child(this.renderDocsDrawer(c)))
-      .when(this.drawer === "new-swarm", el => el.child(this.renderNewSwarmDrawer(c)))
-      .when(this.drawer === "add-member" && hasSwarm, el => el.child(this.renderAddMemberDrawer(c)))
       .when(!fullDrawer && !hasSwarm, el => el.child(this.renderEmptyState(c)))
       .when(!fullDrawer && hasSwarm && this.tab === "overview", el => el.child(this.renderOverviewPane(c, members)))
       .when(!fullDrawer && hasSwarm && this.tab === "board", el => el.child(this.renderBoardPane(c, members, posts)))

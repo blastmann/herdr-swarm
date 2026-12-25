@@ -1,0 +1,23 @@
+# Copy to the private controller directory as config.toml. No workspaces are enabled by default.
+version = 1
+
+[swarm]
+max_workers = 2
+max_verifiers = 1
+max_review_rounds = 2
+allowed_agents = ["codex", "agy"]
+auto_open_board = true
+
+# "inherit" keeps each CLI's existing permissions. Opt in to "full" only for trusted projects.
+# Full access disables the CLI sandbox and routine approvals for new and revived members.
+cli_permissions = "inherit"
+
+# Paths are relative to the directory containing config.toml.
+# Use forward slashes on all platforms. Only register a trusted, local Git root for code.
+# [workspaces.demo]
+# path = '../demo'
+# access = "worktree"
+
+# [workspaces.notes]
+# path = '~/Documents/notes'
+# access = "read"

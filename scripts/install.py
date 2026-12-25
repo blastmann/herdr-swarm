@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preview or install Herdr Swarm source files, skills, and optional personal layout integration."""
+"""Preview or install Herdr Swarm source files, and a shared controller skill."""
 from __future__ import annotations
 
 import argparse
@@ -11,10 +11,14 @@ import tempfile
 import uuid
 
 PROJECT = Path(__file__).resolve().parents[1]
+if sys.version_info < (3, 11):
+    sys.exit("Herdr Swarm requires Python 3.11 or newer.")
+sys.path.insert(0, str(PROJECT / "mods/swarm"))
+from registry import Refused, Registry, local_path
+
 MOD_FILES = (
-    "main.js",
     "mod.json",
-    "jsconfig.json",
+    "board.py", "gitflow.py", "registry.py", "terminals.py", "dispatcher.py",
     "swarm.py",
     "swarm.svg",
     "board.svg",
@@ -44,16 +48,16 @@ MOD_FILES = (
     "chev-right.svg",
     "chev-down.svg",
     "check.svg",
+    "main.js",
 )
 
 
 def safe_path(path: Path) -> Path:
-    """Refuse redirected installation paths, including symlinked parents."""
-    path = Path(path)
-    for current in (path, *path.parents):
-        if current.is_symlink():
-            raise ValueError("Refusing symbolic link: " + str(current))
-    return path
+    """Use the same symlink and Windows reparse-point checks as the controller."""
+    try:
+        return local_path(path)
+    except Refused as exc:
+        raise ValueError("Refusing symbolic link or junction, or non-local path") from exc
 
 
 def atomic_write(path: Path, data: bytes, mode: int) -> None:
@@ -73,115 +77,12 @@ def atomic_write(path: Path, data: bytes, mode: int) -> None:
             os.unlink(temporary)
 
 
-def build_file_plan(
-    app_home: Path,
-    pi_agent_dir: Path,
-    agents_dir: Path,
-    claude_dir: Path,
-    agy_config_dir: Path,
-    with_adapters: bool,
-):
-    files = [
-        (PROJECT / "mods/swarm" / name, app_home / "mods/swarm" / name, 0o755 if name == "swarm.py" else 0o644)
-        for name in MOD_FILES
-    ]
-    if with_adapters:
-        files.append((
-            PROJECT / "extensions/herdr-swarm.ts",
-            pi_agent_dir / "extensions/herdr-swarm.ts",
-            0o644,
-        ))
-        files.append((
-            PROJECT / "skills/herdr-swarm/SKILL.md",
-            agents_dir / "skills/herdr-swarm/SKILL.md",
-            0o644,
-        ))
-        files.append((
-            PROJECT / "skills/herdr-swarm/SKILL.md",
-            agy_config_dir / "skills/herdr-swarm/SKILL.md",
-            0o644,
-        ))
-        files.append((
-            PROJECT / "adapters/claude/commands/herdr-swarm.md",
-            claude_dir / "commands/herdr-swarm.md",
-            0o644,
-        ))
+def build_file_plan(app_home, agents_dir):
+    files = [(PROJECT / "mods/swarm" / name, app_home / "mods/swarm" / name, 0o644)
+             for name in MOD_FILES]
+    skill = "skills/herdr-swarm/SKILL.md"
+    files.append((PROJECT / skill, agents_dir / skill, 0o644))
     return files
-
-
-def find_node(node: dict, target_id: str) -> dict | None:
-    if isinstance(node, dict):
-        if node.get("id") == target_id:
-            return node
-        for child in node.get("children") or []:
-            found = find_node(child, target_id)
-            if found is not None:
-                return found
-    return None
-
-
-def compute_ui_integration_patches(app_home: Path) -> list[tuple[str, Path, bytes]]:
-    """Prepare idempotent patches for personal cloned layout (main-timers.json) and personal tab bar (tabs-timers)."""
-    patches: list[tuple[str, Path, bytes]] = []
-    layout_path = app_home / "layouts/main-timers.json"
-    if layout_path.exists():
-        safe_path(layout_path)
-        tree = json.loads(layout_path.read_text(encoding="utf-8"))
-        # Never edit Herdr's shipped read-only layouts; only personal layouts / clones.
-        if isinstance(tree, dict) and tree.get("cloned_from"):
-            panel_body = find_node(tree, "panel-body")
-            if panel_body and isinstance(panel_body.get("children"), list):
-                has_swarm = any(
-                    isinstance(c, dict) and (c.get("id") == "swarm" or (c.get("content") or {}).get("mod") == "swarm")
-                    for c in panel_body["children"]
-                )
-                if not has_swarm:
-                    panel_body["children"].append({
-                        "id": "swarm",
-                        "type": "block",
-                        "content": {"mod": "swarm"},
-                    })
-                    encoded = (json.dumps(tree, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-                    patches.append(("personal-layout", layout_path, encoded))
-
-    tabs_mod = app_home / "mods/tabs-timers/main.js"
-    if tabs_mod.exists():
-        safe_path(tabs_mod)
-        src = tabs_mod.read_text(encoding="utf-8")
-        if '"swarm"' not in src:
-            old_enabled = 'const enabled = basePanels.includes("context-bridge") ? basePanels : [...basePanels, "context-bridge"];'
-            new_enabled = (
-                'const withBridge = basePanels.includes("context-bridge") ? basePanels : [...basePanels, "context-bridge"];\n'
-                '    const enabled = withBridge.includes("swarm") ? withBridge : [...withBridge, "swarm"];'
-            )
-            old_btn = '.when(enabled.includes("context-bridge"), el => el.child(panelButton("context-bridge", "Bridge", "mods/context-bridge/bridge.svg")))'
-            new_btn = (
-                old_btn
-                + '\n      .when(enabled.includes("swarm"), el => el.child(panelButton("swarm", "Swarm", "mods/swarm/swarm.svg")))'
-            )
-            if old_enabled in src and old_btn in src:
-                updated = src.replace(old_enabled, new_enabled, 1).replace(old_btn, new_btn, 1)
-                patches.append(("personal-tabs-mod", tabs_mod, updated.encode("utf-8")))
-
-    keys_path = app_home / "keys.json"
-    if keys_path.exists():
-        safe_path(keys_path)
-        keys_obj = json.loads(keys_path.read_text(encoding="utf-8"))
-        if isinstance(keys_obj, dict):
-            glob = keys_obj.setdefault("global", {})
-            changed = False
-            if isinstance(glob, dict):
-                if "cmd-alt-s" not in glob:
-                    glob["cmd-alt-s"] = "swarm.toggle"
-                    changed = True
-                if "cmd-shift-s" not in glob:
-                    glob["cmd-shift-s"] = {"command": "mod.open", "args": {"name": "swarm"}}
-                    changed = True
-            if changed:
-                encoded = (json.dumps(keys_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-                patches.append(("keys", keys_path, encoded))
-
-    return patches
 
 
 def preflight(files, replace: bool = False):
@@ -192,11 +93,11 @@ def preflight(files, replace: bool = False):
         data = source.read_bytes()
         if target.exists():
             if not target.is_file():
-                raise ValueError("Not a regular file: " + str(target))
+                raise ValueError("Not a regular file")
             if target.read_bytes() == data:
                 continue
             if not replace:
-                raise ValueError("Existing file differs; review it, then pass --replace: " + str(target))
+                raise ValueError("Existing file differs; review it, then pass --replace")
         changes.append((str(source.relative_to(PROJECT)), target, data, mode))
     return changes
 
@@ -215,68 +116,55 @@ def apply_changes(changes, home: Path):
 
 def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="Write validated files")
     mode.add_argument("--dry-run", action="store_true", help="Preview changes without writing (default)")
     parser.add_argument("--replace", action="store_true", help="Allow overwriting modified target files (backs up first)")
-    parser.add_argument("--no-adapters", action="store_true", help="Install only the Herdr mod without Pi/Skill/Claude files")
-    parser.add_argument(
-        "--integrate-herdr-ui",
-        action="store_true",
-        help="Also wire Swarm button & stack slot into personal cloned layout (main-timers / tabs-timers) and non-conflicting shortcuts",
-    )
-    parser.add_argument("--home", type=Path, help="Override target user home directory")
-    parser.add_argument("--app-home", type=Path, help="Override Herdr app home directory")
-    parser.add_argument("--pi-agent-dir", type=Path, help="Override Pi agent directory")
-    parser.add_argument("--agents-dir", type=Path, help="Override shared ~/.agents directory")
-    parser.add_argument("--claude-dir", type=Path, help="Override ~/.claude directory")
-    parser.add_argument("--agy-config-dir", type=Path, help="Override ~/.gemini/config global Antigravity directory")
+    parser.add_argument("--hub", type=Path, default=PROJECT.parent / "homeManager")
+    parser.add_argument("--home", type=Path)
+    parser.add_argument("--app-home", type=Path)
     args = parser.parse_args(argv)
-
-    home = (args.home or Path.home()).expanduser().resolve()
-    app_home = (
-        args.app_home
-        or (Path(os.environ["HERDR_APP_HOME"]) if not args.home and os.environ.get("HERDR_APP_HOME") else home / ".config/herdr-app")
-    ).expanduser().absolute()
-    pi_agent_dir = (args.pi_agent_dir or home / ".pi/agent").expanduser().absolute()
-    agents_dir = (args.agents_dir or home / ".agents").expanduser().absolute()
-    claude_dir = (args.claude_dir or home / ".claude").expanduser().absolute()
-    agy_config_dir = (args.agy_config_dir or home / ".gemini/config").expanduser().absolute()
-
     try:
-        files = build_file_plan(
-            app_home,
-            pi_agent_dir,
-            agents_dir,
-            claude_dir,
-            agy_config_dir,
-            with_adapters=not args.no_adapters,
-        )
+        home = safe_path((args.home or Path.home()).expanduser())
+        app_env = os.getenv("HERDR_APP_HOME") if not args.home else None
+        data_env = os.getenv("HERDR_SWARM_HOME") if not args.home else None
+        app = safe_path((args.app_home or Path(app_env or home / ".config/herdr-app")).expanduser())
+        state_dir = safe_path(Path(data_env or home / ".config/herdr-swarm").expanduser())
+        hub = safe_path(args.hub.expanduser())
+        if not safe_path(hub / "config.toml").is_file():
+            raise ValueError("Missing registry. Copy config.example.toml to config.toml in the --hub directory.")
+        Registry(hub)
+        files = build_file_plan(app, home / ".agents")
         changes = preflight(files, replace=args.replace or not args.apply)
-        if args.integrate_herdr_ui:
-            for label, target, data in compute_ui_integration_patches(app_home):
-                changes.append((f"ui-integration/{label}/{target.name}", target, data, 0o644))
-
-        for _label, target, _data, _mode in changes:
-            op = "replace" if target.exists() else "install"
-            prefix = op.capitalize() if args.apply else f"Would {op}"
-            print(f"{prefix}: {target}")
-
+        pin = safe_path(app / "mods/swarm/hub.json")
+        # Avoid relying on a Finder/desktop-launcher PATH for the Python version.
+        binding = json.dumps({"hub": str(hub), "python": sys.executable,
+                              "state_dir": str(state_dir)}, ensure_ascii=False).encode("utf-8")
+        if not pin.exists() or pin.read_bytes() != binding:
+            if pin.exists() and args.apply and not args.replace:
+                raise ValueError("Installation is bound to another controller")
+            changes.insert(0, ("mods/swarm/hub.json", pin, binding, 0o600))
+        for label, target, data, mode in changes:
+            print("replace" if target.exists() else "install", label)
         if not changes:
             print("Already up to date (0 changes needed).")
-            return 0
-
-        if args.apply:
+        elif args.apply:
             backup = apply_changes(changes, home)
-            print(f"Installed {len(changes)} item(s).")
+            print("Installed", len(changes), "items.")
             if backup:
-                print(f"Backed up previous files (0600) to: {backup}")
+                print("Backup:", backup.name)
         else:
             print("Dry run only. Re-run with --apply to write changes.")
         return 0
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        print("Swarm installation refused: " + str(exc), file=sys.stderr)
+    except OSError:
+        print("Installation failed; check file permissions.", file=sys.stderr)
+        return 1
+    except (Refused, ValueError) as exc:
+        print("Installation refused:", exc, file=sys.stderr)
         return 1
 
 

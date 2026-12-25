@@ -15,7 +15,9 @@ INSTALLER = PROJECT / "scripts/install.py"
 class InstallerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.home = Path(self.tmp.name) / "home"
+        self.home = Path(self.tmp.name).resolve() / "test home"
+        self.home.mkdir()
+        (self.home / "config.toml").write_text("version = 1\n", encoding="utf-8")
         self.app_home = self.home / ".config/herdr-app"
         (self.app_home / "layouts").mkdir(parents=True)
         (self.app_home / "mods/tabs-timers").mkdir(parents=True)
@@ -54,35 +56,65 @@ class InstallerTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_installer(self, *args: str) -> subprocess.CompletedProcess[str]:
+        env = {k:v for k,v in os.environ.items() if k not in ("HERDR_APP_HOME","HERDR_SWARM_HOME")}
         return subprocess.run(
-            [sys.executable, str(INSTALLER), "--home", str(self.home), *args],
-            capture_output=True,
-            text=True,
+            [sys.executable, str(INSTALLER), "--hub",str(self.home),"--home", str(self.home), *args],
+            capture_output=True, env=env,
+            encoding="utf-8",
         )
 
+    def test_installed_cli_uses_pinned_hub_interpreter_and_data_from_any_cwd(self):
+        app = self.home / "界面 'Test'"
+        (self.home / "config.toml").write_text(
+            "version=1\n[workspaces.example]\npath='.'\naccess='read'\n", encoding="utf-8")
+        applied = self.run_installer("--apply", "--app-home", str(app))
+        self.assertEqual(applied.returncode, 0, msg=applied.stderr)
+        mod = app / "mods/swarm"
+        pin = json.loads((mod / "hub.json").read_text(encoding="utf-8"))
+        self.assertEqual(Path(pin["hub"]), self.home)
+        self.assertEqual(pin["python"], sys.executable)
+        self.assertEqual(Path(pin["state_dir"]), self.home / ".config/herdr-swarm")
+        # A terminal may have different environment variables from the desktop process.
+        other = self.home / "unrelated"
+        other.mkdir()
+        (other / "config.toml").write_text("invalid file", encoding="utf-8")
+        (other / "homeManager.sqlite3").write_bytes(b"should never open this")
+        result = subprocess.run(
+            [pin["python"], "-B", "-X", "utf8", str(mod / "swarm.py"), "snapshot"],
+            cwd=other, env=dict(os.environ, HERDR_SWARM_HOME=str(other)),
+            capture_output=True, encoding="utf-8", check=True)
+        data = json.loads(result.stdout)["data"]
+        self.assertEqual(data["workspaces"], [{"id":"example","access":"read"}])
+        self.assertEqual(data["swarms"], [])
+        self.assertFalse(Path(pin["state_dir"]).exists())
+        self.assertNotIn(str(self.home), result.stdout)
+
+    def test_invalid_registry_does_not_install_anything(self):
+        (self.home / "config.toml").write_text("version=22",encoding="utf-8")
+        bad = self.run_installer("--apply")
+        self.assertNotEqual(bad.returncode,0)
+        self.assertIn("不支持的工作区配置版本",bad.stderr)
+        self.assertFalse((self.app_home / "mods/swarm").exists())
+
     def test_dry_run_apply_idempotence_replace_backup_and_symlink_refusal(self) -> None:
-        dry = self.run_installer("--dry-run", "--integrate-herdr-ui")
+        dry = self.run_installer("--dry-run")
         self.assertEqual(dry.returncode, 0, msg=dry.stderr)
         self.assertFalse((self.app_home / "mods/swarm/main.js").exists())
 
-        applied = self.run_installer("--apply", "--integrate-herdr-ui")
+        applied = self.run_installer("--apply")
         self.assertEqual(applied.returncode, 0, msg=applied.stderr)
         self.assertTrue((self.app_home / "mods/swarm/main.js").is_file())
         for icon in ("bee-queen.svg", "avatar-queen.svg", "avatar-worker-blue.svg", "play.svg", "search.svg", "check.svg"):
             self.assertTrue((self.app_home / "mods/swarm" / icon).is_file(), f"missing installed asset {icon}")
         self.assertTrue((self.home / ".agents/skills/herdr-swarm/SKILL.md").is_file())
-        self.assertTrue((self.home / ".gemini/config/skills/herdr-swarm/SKILL.md").is_file())
-        self.assertTrue((self.home / ".pi/agent/extensions/herdr-swarm.ts").is_file())
-        self.assertTrue((self.home / ".claude/commands/herdr-swarm.md").is_file())
-
-        # Personal layout and tabs-timers were wired cleanly
-        patched_layout = json.loads((self.app_home / "layouts/main-timers.json").read_text(encoding="utf-8"))
-        panel_children = patched_layout["children"][0]["children"][0]["children"]
-        self.assertTrue(any(c["id"] == "swarm" for c in panel_children))
-        self.assertIn('"swarm"', (self.app_home / "mods/tabs-timers/main.js").read_text(encoding="utf-8"))
+        for extra in (".gemini", ".pi", ".claude"):
+            self.assertFalse((self.home / extra).exists())
+        self.assertTrue((self.app_home / "mods/swarm/hub.json").is_file())
+        self.assertNotIn("swarm", (self.app_home / "layouts/main-timers.json").read_text())
+        self.assertNotIn("swarm", (self.app_home / "mods/tabs-timers/main.js").read_text())
 
         # Re-running is idempotent (0 changes needed)
-        again = self.run_installer("--apply", "--integrate-herdr-ui")
+        again = self.run_installer("--apply")
         self.assertEqual(again.returncode, 0)
         self.assertIn("Already up to date", again.stdout)
 
@@ -97,12 +129,17 @@ class InstallerTests(unittest.TestCase):
         swarm_backups = list((self.home / ".config/herdr-swarm/backups").rglob("mods/swarm/main.js"))
         ui_backups = list((self.home / ".config/herdr-swarm/backups").rglob("ui-integration/personal-tabs-mod/main.js"))
         self.assertEqual(len(swarm_backups), 1)
-        self.assertEqual(len(ui_backups), 1)
-        self.assertEqual(os.stat(swarm_backups[0]).st_mode & 0o777, 0o600)
+        self.assertEqual(len(ui_backups), 0)
+        if os.name != "nt":
+            self.assertEqual(os.stat(swarm_backups[0]).st_mode & 0o777, 0o600)
 
         # Symlink target is strictly refused
         target_js.unlink()
-        os.symlink("/tmp/somewhere", target_js)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(self.home / ".agents"),str(target_js))
+        else:
+            os.symlink(self.home / "missing", target_js)
         sym_refused = self.run_installer("--apply", "--replace")
         self.assertNotEqual(sym_refused.returncode, 0)
         self.assertIn("symbolic link", sym_refused.stderr)

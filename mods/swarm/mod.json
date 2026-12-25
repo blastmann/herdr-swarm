@@ -7,15 +7,15 @@
   },
   "palette": [
     {
-      "title": "Swarm: Open Multi-Agent Board",
+      "title": "Swarm · 打开协作看板",
       "command": "mod.open",
       "args": { "name": "swarm" },
-      "words": "swarm board agents antigravity agy claude codex pi"
+      "words": "swarm board homeManager 协作 看板 成员"
     },
     {
-      "title": "Swarm: Open Board in New Tab",
+      "title": "Swarm · 在新标签页打开看板",
       "command": "tab.new",
-      "args": { "name": "Swarm", "mod": "swarm" },
+      "args": { "name": "协作看板", "mod": "swarm" },
       "words": "swarm tab multi-agent"
     }
   ]
