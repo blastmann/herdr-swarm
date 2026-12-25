@@ -1378,7 +1378,8 @@ export default class SwarmPanel extends View {
   renderBudget(c) {
     const { used, limit } = this.field("budget");
     return div().text_size(12).text_color(c.muted)
-      .child(displayText(`Pi 配额 · 已用 ${used ?? "—"} / ${limit ?? "—"}`));
+      .child(displayText(limit === null ? `Pi 请求 · ${used ?? "—"} 次 · 不限次数`
+        : `Pi 配额 · 已用 ${used ?? "—"} / ${limit ?? "—"}`));
   }
 
   switchTab(tab, cx) {

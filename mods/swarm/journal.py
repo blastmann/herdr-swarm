@@ -183,15 +183,20 @@ def budget(db, reg, sid):
     return {"used":used,"limit":reg.pi_limit,"enabled":"pi" in reg.agents}
 
 
+def has_capacity(current):
+    return current["limit"] is None or current["used"] < current["limit"]
+
+
 def charge(db, reg, sid, name):
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
     current = budget(db,reg,sid)
     member = assignment(db,sid,name)
-    allowed = bool(current["enabled"] and member and not member["paused"] and current["used"] < current["limit"])
+    allowed = bool(current["enabled"] and member and not member["paused"] and has_capacity(current))
     if allowed:
         db.execute("INSERT INTO requests(sid,name,created_at) VALUES(?,?,?)",(sid,name,time.time()))
-        event(db,sid,"request",name,f"Pi {current['used']+1}/{current['limit']}")
+        suffix = "" if current["limit"] is None else f"/{current['limit']}"
+        event(db,sid,"request",name,f"Pi {current['used']+1}{suffix}")
     elif member and not member["paused"]:
         db.execute("UPDATE assignments SET paused=1 WHERE id=?",(member["id"],))
         db.execute("UPDATE members SET delivery_error='Pi 请求额度不足，成员已暂停' WHERE swarm_id=? AND name=?",

@@ -29,8 +29,10 @@ def options(reg, cfg, opts):
     reg.memory = opts.get("memory_enabled", True)
     reg.hooks = opts.get("native_hooks", False)
     require(all(type(x) is bool for x in (reg.pi_enabled, reg.nightly, reg.memory, reg.hooks)), "开关必须是布尔值")
-    reg.pi_limit = pi.get("max_requests_per_swarm", 24)
-    require(type(reg.pi_limit) is int and 0 <= reg.pi_limit <= 10000, "Pi 请求额度无效")
+    # An omitted cap leaves metering on. Explicit zero still blocks all requests.
+    reg.pi_limit = pi.get("max_requests_per_swarm")
+    require(reg.pi_limit is None or (type(reg.pi_limit) is int and 0 <= reg.pi_limit <= 10000),
+            "Pi 请求额度无效")
     reg.pi_model = {k:pi.get(k, "") for k in ("provider", "model")}
     require(all(isinstance(x, str) and re.fullmatch(r"[\w./:@+-]{0,160}", x) for x in reg.pi_model.values()),
             "Pi 模型或提供方无效")

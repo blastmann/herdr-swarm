@@ -483,6 +483,11 @@ for (const page of ["1", "3"]) {
   assert.match(labels(), /Pi 配额 · 已用 3 \/ 4/);
   assert.match(labels(), /接口工程师 · 集成 · 任务 api-17 · Pi 配额暂停/);
 }
+updated.active.swarm.budget = { used: 25, limit: null };
+updated.active.members[1].budget_paused = false;
+await reloadJournal();
+assert.match(labels(), /Pi 请求 · 25 次 · 不限次数/);
+assert.doesNotMatch(labels(), /Pi 配额暂停/);
 const beforeJournal = executions.length;
 key("5");
 click("trace-attempt-2");

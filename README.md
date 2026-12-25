@@ -7,10 +7,10 @@
 
 本项目是 [shentry/herdr-swarm](https://github.com/shentry/herdr-swarm/tree/743b4d004275737c536389d9c80d315cb6d23206) 的独立 fork。保留原生 GPUI 看板、图标、Python 与 SQLite，增加本地工作区注册、会话绑定、独立工作树、候选集成和按版本验收。保留上游 MIT 许可证。
 
-## 0.4.4
+## 0.4.5
 
 - 七页原生看板提供事件回放、检查点、记忆纠错和反思。动态专业角色按阶段轮换，仍由当前 Codex 或 agy 会话主控。
-- 可选的交互式 Pi 主机使用本机 Pi SDK，按模型请求扣减，独立夜间复盘由 Core 托管。公开示例默认关闭 Pi 和夜间服务。
+- 交互式 Pi 使用本机 Pi SDK。前台默认只统计请求次数，不设上限。升级时保留显式设置的数字上限，删除 `swarm.pi.max_requests_per_swarm` 即可取消。独立夜间复盘由 Core 托管。公开示例默认关闭 Pi 和夜间服务。
 - 每个项目有独立证据和知识索引。验收前写入代码候选，验收后才能检索。调研任务只写本机。
 - [角色、模型额度、命令、数据流与回退指南](LEARNING.md) · [配置示例](config.example.toml)
 

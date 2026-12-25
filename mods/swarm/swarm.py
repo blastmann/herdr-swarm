@@ -427,7 +427,8 @@ def command(reg, args):
             probe = p.returncode==0 and json.loads(p.stdout).get("ok") is True
         except (OSError,ValueError,Refused,subprocess.TimeoutExpired):
             pass
-        return dict(version="0.4.4",core=bool(core.HC),pi_sdk=probe,pi_enabled="pi" in reg.agents,
+        return dict(version="0.4.5",core=bool(core.HC),pi_sdk=probe,pi_enabled="pi" in reg.agents,
+                    pi_request_limit=reg.pi_limit,
                     review=reg.nightly,roles=len(reg.roles),memory=reg.memory)
     if cmd == "workspaces":
         if os.environ.get("HC_TERMINAL_ID"):
@@ -548,7 +549,7 @@ def command(reg, args):
             require(m,"未找到待交接成员")
             seat = journal.assignment(db,sid,m["name"])
             if cmd=="unblock":
-                require(seat and seat["paused"] and journal.budget(db,reg,sid)["used"]<reg.pi_limit,
+                require(seat and seat["paused"] and journal.has_capacity(journal.budget(db,reg,sid)),
                         "请先人工调整 Pi 额度")
                 db.execute("UPDATE assignments SET paused=0 WHERE id=?",(seat["id"],))
                 db.execute("UPDATE members SET delivery_error='' WHERE swarm_id=? AND name=?",(sid,m["name"]))

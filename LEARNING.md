@@ -49,7 +49,7 @@ python3 -X utf8 -B "$sw" review preview
 1. `init --bind-self --workspace-id demo --mode research --goal 检查重试` 后，用 `assign --swarm ID --name api --agent pi --task retries --specialty researcher --stage research --brief 核对重试与失败条件` 派发。`add` 仍兼容旧工作流。最多两名执行者和一名独立验证者。
 2. 读取 `board --swarm ID`，按消息序号 `ack`，交付使用 `submit`。需要换人时成员先 `park` 并结束本轮。主控用 `handoff --swarm ID --name api --summary 已核对现状` 释放席位，替补使用相同 task 和新名字。原终端继续保留，旧席位不能再操作消息板。
 3. `integrate --swarm ID` 后分配 `assign --swarm ID --agent pi --role verifier --name verifier --brief 独立复核`。代码候选和各实现者分支隔离。注册的 `[workspaces.demo.checks]` 中每个键都要通过 `check --swarm ID --key tests`。检查直接执行配置的参数数组，只保留结果。只登记可信命令，避免脚本含凭据或部署行为。
-4. `budget --swarm ID` 显示用量。默认一个 Swarm 共 24 次逻辑模型请求，工具续轮、压缩、重试、换人和分叉共用。发出前同步预扣，拒绝或账本不可用立即阻断。进程在预扣后崩溃也保留计数，以免重复消费。供应商内部 HTTP 重试不在独立计数范围内。人工调整本机上限后运行 `unblock --swarm ID --name api`，核实原终端后继续。原终端已退出时可 `revive`，不自动切换引擎。
+4. 前台 Pi 默认不限请求次数。省略 `[swarm.pi]` 下的 `max_requests_per_swarm` 即可。升级自 0.4.4 时，已有数字上限继续生效，删除该项可取消上限。显式设为 0 会阻止请求。`doctor` 的 `pi_request_limit` 和 `budget --swarm ID` 的 `limit` 在不限次数时为 `null`。逻辑请求仍在发送前计数，工具续轮、压缩、重试、换人和分叉共用统计。供应商费用和限流仍适用。已因旧额度暂停的成员需由主控核实后执行 `unblock --swarm ID --name api`。此设置不影响夜间复盘。
 
 ## 轨迹和接手
 

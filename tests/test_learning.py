@@ -94,6 +94,24 @@ stages=["implementation"]
         self.assertFalse(self.bridge(pi,"charge")["allowed"])
         self.assertEqual(self.call("budget")["used"],3)
 
+    def test_pi_without_cap_keeps_counting_and_preserves_other_controls(self):
+        self.enable(0)
+        self.begin()
+        pi = self.add(engine="pi")
+        self.assertFalse(self.bridge(pi,"charge")["allowed"])
+        raw = self.config.read_text(encoding="utf-8")
+        self.config.write_text(raw.replace("max_requests_per_swarm=0\n",""),encoding="utf-8")
+        self.call("unblock","--name","api")
+        for _ in range(30):
+            self.assertTrue(self.bridge(pi,"charge")["allowed"])
+        self.assertEqual(self.call("budget"),dict(used=30,limit=None,enabled=True))
+        snap = self.call("snapshot")
+        self.assertFalse(snap["members"][1]["budget_paused"])
+        self.assertEqual(snap["activeSwarm"]["review"]["limit"],3)
+        self.assertEqual(self.call("trace")["events"][-1]["summary"],"Pi 30")
+        self.call("set","--status","paused")
+        self.assertRaises(Refused,self.bridge,pi,"charge")
+
     def test_roles_stage_handoff_and_slot_lease(self):
         self.enable()
         self.begin()
