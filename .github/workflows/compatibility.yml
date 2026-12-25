@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      mac_arch:
+        description: 'macOS runner architecture'
+        type: choice
+        options: [arm64, intel]
+        default: arm64
 
 permissions:
   contents: read
@@ -22,7 +28,9 @@ jobs:
             python: "3.11"
           - os: windows-latest
             python: "3.13"
-          - os: macos-latest
+          # Test Intel on each change and allow the same suite on Apple Silicon
+          # via Run workflow, independently of hosted ARM runner availability.
+          - os: ${{ inputs.mac_arch == 'arm64' && 'macos-latest' || 'macos-15-intel' }}
             python: "3.13"
     env:
       PYTHONUTF8: "1"

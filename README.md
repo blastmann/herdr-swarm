@@ -107,6 +107,6 @@ access = "read"
 
 ## 测试、升级与回退
 
-在源码目录运行 `npm test`。测试使用临时项目和真实 Git，不调用模型。CI 分别在 Windows、macOS 与 Linux 执行后端测试和看板 VM 测试。真实桌面渲染、已登录 CLI 和交互审批需在本机验证。
+在源码目录运行 `npm test`。测试使用临时项目和真实 Git，不调用模型。CI 在 Windows、macOS（Intel）与 Linux 执行后端测试和看板 VM 测试。在 [Actions](https://github.com/blastmann/herdr-swarm/actions/workflows/compatibility.yml) 选择 Run workflow 可切换到 Apple Silicon（arm64）。真实桌面渲染、已登录 CLI 和交互审批需在本机验证。
 
 升级前结束活动群，备份本地配置、数据及工作树。先执行同样的 `--dry-run`。只有确认要替换列出的文件时才执行 `--apply --replace`。旧文件按相对路径保存在 `~/.config/herdr-swarm/backups`。回退时从对应备份恢复 Mod 和共享技能，或将新装的两个目录移出加载路径。无需停止 Core。详见[运行与验证说明](RECIPE.md)。
