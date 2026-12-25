@@ -149,7 +149,10 @@ export async function interactive(pi, session, { stdin, stdout } = process) {
   const feed = data => buffer.process(data);
   const end = () => input.end();
   buffer.on("data", data => input.write(data));
-  buffer.on("paste", text => input.write(text.replace(/\r\n?|\n/g, "\u2028")
+  // Recent readline versions also submit on Unicode line separators.
+  // Keep each bracketed paste in one turn, escaping literal return glyphs.
+  buffer.on("paste", text => input.write(text.replaceAll("↵", "↵↵")
+    .replace(/\r\n?|[\n\u2028\u2029]/g, "↵n")
     .replace(/\t/g, "    ").replace(/[\x00-\x1f\x7f-\x9f]/g, "")));
   const lines = createInterface({ input: terminal ? input : stdin, output: stdout, terminal, prompt: "pi> " });
   if (terminal) {
@@ -170,7 +173,7 @@ export async function interactive(pi, session, { stdin, stdout } = process) {
       if (line.trim()) {
         status("working", stdout);
         try {
-          const reply = await turn(session, line.replaceAll("\u2028", "\n"));
+          const reply = await turn(session, line.replace(/↵([↵n])/g, (_, c) => c === "n" ? "\n" : c));
           stdout.write(stripVTControlCharacters(reply).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "") + "\n");
           status("done", stdout);
         } catch {

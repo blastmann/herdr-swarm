@@ -146,7 +146,7 @@ test("interactive waits for a full hc paste and emits one Herdr turn", async t =
       assert.deepEqual(f.calls, []);
       setImmediate(() => {
         stdin.write("\x1b[200~第一行\r\n");
-        stdin.end("第二行\x1b[201~\r");
+        stdin.end("第二行\u2028第三行↵n\x1b[201~\r");
       });
     }
   });
@@ -154,7 +154,7 @@ test("interactive waits for a full hc paste and emits one Herdr turn", async t =
   assert.equal(stdin.isRaw, false);
   assert.equal(f.state.callCount, 1);
   const user = f.session.messages.find(m => m.role === "user");
-  assert.equal(typeof user.content === "string" ? user.content : user.content[0].text, "第一行\n第二行");
+  assert.equal(typeof user.content === "string" ? user.content : user.content[0].text, "第一行\n第二行\n第三行↵n");
   assert.deepEqual(output.match(/state=\w+:app=pi/g),
     ["state=idle:app=pi", "state=working:app=pi", "state=done:app=pi"]);
   assert.ok(output.includes("received"));
