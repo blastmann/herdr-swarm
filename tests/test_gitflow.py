@@ -563,6 +563,11 @@ class GitflowIntegrationTests(unittest.TestCase):
     def test_integrate_fails_cleanly_without_git_identity(self) -> None:
         no_id_repo = self.tmp_root / "no-id-repo"
         self._init_repo(no_id_repo, with_commit=False, with_identity=False)
+        # Some runners supply an identity or let Git infer it from the host.
+        # setUp's environment patch restores these variables after the test.
+        for key in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"):
+            os.environ.pop(key, None)
+        _run_git(no_id_repo, "config", "--local", "user.useConfigOnly", "true")
         (no_id_repo / "README.md").write_text("init\n", encoding="utf-8")
         _run_git(no_id_repo, "add", "README.md")
         _run_git(
