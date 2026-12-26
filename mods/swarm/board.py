@@ -156,7 +156,24 @@ CREATE INDEX IF NOT EXISTS idx_members_terminal ON members(terminal_address);
 CREATE TABLE IF NOT EXISTS member_turns(
     binding TEXT PRIMARY KEY, turn INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS dispatches (
+    sid TEXT PRIMARY KEY REFERENCES swarms(swarm_id),
+    request_key TEXT NOT NULL UNIQUE,
+    payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS review_steps (
+    sid TEXT NOT NULL REFERENCES dispatches(sid), attempt INTEGER NOT NULL,
+    seq INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY(sid, seq)
+);
 """
+
+def workflow(conn, sid):
+    # A read-only preview may be the first use of a database created before 0.5.
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatches'").fetchone():
+        if conn.execute("SELECT 1 FROM dispatches WHERE sid=?", (sid,)).fetchone():
+            return "dispatch"
+    return "team"
+
 
 @contextmanager
 def connect_db(read=False):
@@ -298,6 +315,8 @@ def insert_post(
     body: str,
     kind: str = "post",
     explicit_to: list[str] | None = None,
+    *,
+    notify: bool = True,
 ) -> dict[str, Any]:
     text = note(body)
     if not text:
@@ -310,7 +329,7 @@ def insert_post(
         (swarm_id,),
     ).fetchall()
     roster_names = [r["name"] for r in roster_rows]
-    mentions = parse_mentions(text, roster_names, explicit_to)
+    mentions = parse_mentions(text, roster_names, explicit_to) if notify else []
     # Freeze recipients at publish time. A late joiner must not receive an earlier @all.
     mentions = expand_recipients(mentions, roster_names, sender)
     next_seq = int(
@@ -382,6 +401,8 @@ def build_threads_and_tasks(
         }
 
     def infer_member_completion(m):
+        if m.get("submitted") and swarm["review_status"] == "awaiting_controller":
+            return "awaiting_controller", 0
         if m.get("submitted") or (m["role"] == "verifier" and swarm["review_status"] == "passed"):
             return "done", m.get("last_post_seq", 0)
         if m["state"] in ("blocked", "stopped", "unknown"):
@@ -534,6 +555,8 @@ def build_threads_and_tasks(
             t_status = "done"
         elif blocked_n > 0:
             t_status = "blocked"
+        elif any(x["status"] == "awaiting_controller" for x in t_list):
+            t_status = "awaiting_controller"
         elif active_n > 0:
             t_status = "active"
         else:
@@ -688,6 +711,7 @@ def serialize_swarm_detail(
         "handoffs": list(handoffs.values()),
     }
     swarm_meta = {
+        "workflow": workflow(conn, swarm_id),
         "swarm_id": swarm["swarm_id"],
         "swarmId": swarm["swarm_id"],
         "space_id": swarm["space_id"],
@@ -708,6 +732,11 @@ def serialize_swarm_detail(
         "updated_at": swarm["updated_at"],
         "updatedAt": swarm["updated_at"],
     }
+    if swarm_meta["workflow"]=="dispatch" and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_steps'").fetchone():
+        swarm_meta["review_steps"] = [dict(r) for r in conn.execute(
+            "SELECT seq,status FROM review_steps WHERE sid=? AND attempt=? ORDER BY seq",
+            (swarm_id,journal.run(conn,swarm_id)["attempt"]))]
     return {
         "swarm": swarm_meta,
         "activeSwarm": swarm_meta,

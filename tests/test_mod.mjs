@@ -733,4 +733,196 @@ for (const [platform, python, state_dir] of [
 }
 sandbox.readTextFile = async () => JSON.stringify({python:"relative.exe"});
 await assert.rejects(new SwarmPanel().command(["snapshot"]), /Python/);
+// 4. Unified dispatch & team UI: workflow distinction, awaiting_controller consistency, no code/verify prompts for dispatch
+elements = [];
+const emptyView = new SwarmPanel();
+inCheck = true;
+emptyView.init({}, checkCx);
+emptyView.render();
+assert(find("empty-swarm") && !find("empty-create-swarm"));
+assert.match(labels(), /找个人检查/);
+inCheck = false;
+
+const dispatchSwarms = [
+  { swarm_id: "D1", workspace_id: "proj-doc", title: "检查发布说明", workflow: "dispatch", review_status: "awaiting_controller", status: "active", post_count: 2 },
+  { swarm_id: "D2", workspace_id: "proj-doc", title: "核对权限清单", workflow: "dispatch", review_status: "accepted", status: "completed", post_count: 3 },
+  { swarm_id: "D3", workspace_id: "proj-doc", title: "复查配置项", workflow: "dispatch", review_status: "rework", status: "active", post_count: 4 },
+  { swarm_id: "D4", workspace_id: "proj-doc", title: "暂停中的检查", workflow: "dispatch", review_status: "pending", status: "paused", post_count: 1 },
+  { swarm_id: "T1", workspace_id: "proj-app", title: "标准团队任务", workflow: "team", review_status: "review", candidate_sha: "deadbeef1234", status: "active", post_count: 5 },
+  { swarm_id: "L1", workspace_id: "proj-legacy", title: "历史旧群", status: "active", post_count: 1 },
+];
+
+function dispatchSnapshot(id, overrides = {}) {
+  const item = dispatchSwarms.find(s => s.swarm_id === id);
+  const isDisp = item.workflow === "dispatch";
+  const taskStatus = overrides.taskStatus ?? (item.review_status === "awaiting_controller" ? "awaiting_controller" : item.review_status === "accepted" ? "done" : "in_progress");
+  const active = {
+    swarm: {
+      swarm_id: item.swarm_id,
+      workspace_id: item.workspace_id,
+      title: item.title,
+      goal: isDisp ? "只读检查目标文件并提交结论。" : "多成员开发并验证。",
+      status: item.status,
+      post_count: item.post_count,
+      candidate_sha: overrides.candidate_sha ?? (isDisp ? "should-not-show-sha" : item.candidate_sha || ""),
+      ...(overrides.omitSwarmWorkflow ? {} : { workflow: item.workflow, review_status: item.review_status }),
+    },
+    members: [
+      { name: "coordinator", role: "coordinator", agent_key: "claude", agent_label: "Claude Code", terminal_address: "t10", workspace_mode: "inherit", lifecycle: "active", state: "waiting", last_post_seq: 1, last_summary: "已派发", unread_mentions: 0 },
+      { name: "checker", role: "worker", agent_key: "pi", agent_label: "Pi", terminal_address: "t11", workspace_mode: isDisp ? "inherit" : "worktree", branch: "swarm/demo/checker", thread_id: "check-slice", lifecycle: "active", state: "waiting", last_post_seq: 2, last_summary: "已交付检查结论", unread_mentions: 0 },
+    ],
+    posts: [
+      { seq: 1, sender: "coordinator", kind: "brief", recipients: ["checker"], expanded_recipients: ["checker"], body: "@checker 检查文档", created_at: nowSec - 60 },
+      { seq: 2, sender: "checker", kind: "handoff", recipients: ["coordinator"], expanded_recipients: ["coordinator"], body: "@coordinator 检查完成，请主控复核", created_at: nowSec - 10 },
+    ],
+    edges: [{ from: "coordinator", to: "checker", count: 1, last_seq: 1 }, { from: "checker", to: "coordinator", count: 1, last_seq: 2 }],
+    threads: [
+      {
+        id: "check-slice",
+        title: "文档检查",
+        description: "检查变更与说明一致性",
+        members: ["checker"],
+        tasks: [{ id: "tk-1", thread_id: "check-slice", title: "核对发布说明", member: "checker", status: taskStatus, completed_seq: 2 }],
+        done_count: taskStatus === "done" ? 1 : 0,
+        total_count: 1,
+        status: taskStatus === "done" ? "done" : "active",
+      },
+    ],
+    tasks: [{ id: "tk-1", thread_id: "check-slice", title: "核对发布说明", member: "checker", status: taskStatus, completed_seq: 2 }],
+    // Intentionally pass stale done: 1 when awaiting_controller to verify UI never treats awaiting_controller as done
+    task_summary: { done: 1, total: 1 },
+    docs: { context_md: "# Context", decisions_md: "", index_md: "", handoffs: [] },
+  };
+  return response({
+    active,
+    activeSwarm: {
+      swarm_id: item.swarm_id,
+      workflow: item.workflow,
+      review_status: item.review_status,
+      candidate_sha: overrides.candidate_sha ?? (isDisp ? "should-not-show-sha" : item.candidate_sha || ""),
+    },
+    swarms: dispatchSwarms,
+    workspaces: [{ id: "proj-doc", access: "read" }],
+  });
+}
+
+sandbox.readTextFile = async () => null;
+sandbox.herdrWindow = () => ({ visible: true, platform: "windows" });
+sandbox.props = () => ({});
+const [unified, loadUnified] = start();
+// Load D1 via activeSwarm fallback fields to verify activeSwarm merge
+mockResponse = dispatchSnapshot("D1", { omitSwarmWorkflow: true });
+await loadUnified(liveCx);
+draw(unified);
+
+// Switcher distinguishes dispatch vs team and shows statuses
+assert(find("sw-pill-D1") && find("sw-pill-D2") && find("sw-pill-D3") && find("sw-pill-D4") && find("sw-pill-T1") && find("sw-pill-L1"));
+const d1OverviewLabels = labels();
+assert.match(d1OverviewLabels, /单人派发/);
+assert.match(d1OverviewLabels, /单人只读派发/);
+assert.match(d1OverviewLabels, /待主控复核/);
+assert.match(d1OverviewLabels, /0 \/ 1[\s\S]*项任务已完成[\s\S]*1 项待主控复核/);
+assert.match(d1OverviewLabels, /0\/1/);
+assert(!find("candidate-status"), "dispatch must not show candidate commit / independent verification status");
+assert.doesNotMatch(d1OverviewLabels, /候选提交|交付版本|should-not-show|验证 ·/);
+assert(!elements.some(e => /^(btn-accept|btn-verify|btn-approve-review|hdr-start|hdr-create)/.test(e.id || "")));
+
+// Expand tasks & thread card in Overview: awaiting_controller must show 待主控复核, no branch tag in dispatch
+find("overview-tasks-toggle").click({}, liveCx);
+find("overview-thread-check-slice").children[0].click({}, liveCx);
+draw(unified);
+assert(find("overview-task-tk-1"));
+assert.match(labels(), /核对发布说明[\s\S]*待主控复核/);
+assert.doesNotMatch(labels(), /swarm\/demo\/checker/);
+
+// Hive graph consistency: awaiting_controller is NOT green/done and count matches 0 / 1
+unified.switchTab("graph", liveCx);
+unified.graphMode = "hive";
+unified.width = 760;
+elements = [];
+paintedPaths = [];
+unified.render();
+assert.match(labels(), /0 \/ 1 已完成[\s\S]*待主控复核 1/);
+assert.match(labels(), /0\/1 · 待复核/);
+assert(!paintedPaths.some(p => p.color === "#77be6b" || p.color === "#161b17"), "awaiting_controller hex must not paint green done state");
+find("hive-hex-check-slice").click({}, liveCx);
+draw(unified);
+assert.match(labels(), /文档检查 \(0\/1 · 待主控复核\)/);
+
+// Replaying a completed task must use the review state at the chosen message.
+const savedDetail = unified.detail;
+unified.detail = {
+  ...savedDetail,
+  swarm: { ...savedDetail.swarm, review_status: "accepted",
+    review_steps: [
+      { seq: 2, status: "awaiting_controller" }, { seq: 4, status: "in_progress" },
+      { seq: 5, status: "awaiting_controller" }, { seq: 6, status: "done" },
+    ] },
+  posts: Array.from({length: 6}, (_, i) => ({seq: i+1, sender: "checker", kind: "post", body: "context"})),
+};
+for (const [seq, awaiting, done] of [[1,0,0],[2,1,0],[3,1,0],[4,0,0],[5,1,0],[6,0,1]]) {
+  unified.replaySeq = seq;
+  const snapshot = unified.computeGraphSnapshot(unified.enrichedMembers());
+  assert.equal(snapshot.awaitingTotal, awaiting);
+  assert.equal(snapshot.doneTotal, done);
+}
+unified.replaySeq = null;
+unified.detail = savedDetail;
+
+// Members tab in dispatch: no Diff button, no branch badge, no 工作树 prompt, reap & post still work
+unified.switchTab("members", liveCx);
+unified.hoveredMember = "checker";
+draw(unified);
+assert(!find("act-diff-checker"), "dispatch member must not show Diff action");
+assert(find("act-reap-checker") && find("act-at-checker") && find("act-handoff-checker") && find("reap-all"));
+assert.doesNotMatch(labels(), /分支 ·|工作树|集成提交/);
+assert.match(labels(), /revive/);
+
+// Board tab in dispatch: filter chip uses 交付 / 完成 and posting works
+unified.switchTab("board", liveCx);
+unified.showFilterBar = true;
+draw(unified);
+assert.match(labels(), /交付 \/ 完成/);
+assert.doesNotMatch(labels(), /验证 \/ 完成/);
+unified.postInput.set_value("@checker 补充结论");
+unified.submitBoardPost(liveCx);
+await spawned.at(-1)(liveCx);
+assert.deepEqual(lastArgs(), ["post", "--swarm", "D1", "--from", "user", "--body", "@checker 补充结论"]);
+mockResponse = dispatchSnapshot("D1");
+await spawned.at(-1)(liveCx);
+
+// Switch to D2 (accepted): overview and graph both show 1 / 1 done and 已复核
+find("sw-pill-D2").click({}, liveCx);
+mockResponse = dispatchSnapshot("D2");
+await spawned.at(-1)(liveCx);
+unified.switchTab("overview", liveCx);
+draw(unified);
+assert.match(labels(), /已复核/);
+assert.match(labels(), /主控复核已通过/);
+assert.match(labels(), /1 \/ 1[\s\S]*项任务已完成/);
+assert(!find("overview-tasks-awaiting"));
+
+// Switch to D3 (rework) and D4 (paused)
+find("sw-pill-D3").click({}, liveCx);
+mockResponse = dispatchSnapshot("D3");
+await spawned.at(-1)(liveCx);
+draw(unified);
+assert.match(labels(), /已退回/);
+
+find("sw-pill-D4").click({}, liveCx);
+mockResponse = dispatchSnapshot("D4");
+await spawned.at(-1)(liveCx);
+draw(unified);
+assert(find("hdr-paused-pill"));
+assert.match(labels(), /已暂停/);
+
+// Switch to L1 (legacy without workflow): defaults to team and shows candidate-status
+find("sw-pill-L1").click({}, liveCx);
+mockResponse = dispatchSnapshot("L1");
+await spawned.at(-1)(liveCx);
+draw(unified);
+assert(find("candidate-status"));
+assert.match(labels(), /团队/);
+assert.match(labels(), /候选提交/);
+
 console.log("GPUI Swarm VM tests passed");

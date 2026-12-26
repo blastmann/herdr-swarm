@@ -11,6 +11,8 @@ BUILTIN = {
     "planner": ("拆解目标、风险、验收标准", ["planning"], READ, ["plan"]),
     "architect": ("审查边界和方案取舍", ["planning", "design"], READ, ["decision"]),
     "researcher": ("调查并标明来源与不确定性", ["research", "planning"], READ, ["evidence"]),
+    "ops_observer": ("核对已授权的运维对象，仅通过 Herdr 只读检查，先脱敏再展示，禁止改动、重试或触发业务",
+                     ["research"], READ + ["hc_read"], ["status", "evidence", "gaps"]),
     "developer": ("实现和修复，提交可复现变更", ["implementation", "rework"], WRITE, ["commit", "tests"]),
     "tester": ("补充测试、核对回归", ["testing", "rework"], WRITE, ["test-report"]),
     "reviewer": ("检查缺陷、安全边界和回归", ["review", "testing", "design"], READ, ["findings"]),
@@ -48,7 +50,7 @@ def options(reg, cfg, opts):
     reg.roles = {}
     for name, (description, stages, tools, deliverables) in BUILTIN.items():
         reg.roles[name] = dict(extends=name, description=description, stages=stages, tools=tools,
-                               deliverables=deliverables, agents=AGENTS[:2] if name == "coordinator" else AGENTS)
+                               deliverables=deliverables, agents=AGENTS[:2] if name in ("coordinator","ops_observer") else AGENTS)
     custom = cfg.get("roles", {})
     require(isinstance(custom, dict), "角色配置无效")
     for key, spec in custom.items():

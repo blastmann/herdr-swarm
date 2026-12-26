@@ -1,5 +1,39 @@
 # Windows、macOS 和 Linux 运行与验证说明
 
+## 单人只读派发
+
+`dispatch` 和团队的 `init` 进入同一个任务库，使用相同的成员、消息、检查点、留痕和调度器。一个主控只同时承担一个活动或暂停任务。旧版任务按团队显示。历史 Markdown 保留在本机，不扫描或导入私有内容。
+
+| 用户意图 | 命令 | 完成条件 |
+| --- | --- | --- |
+| 委托一人只读检查、调研或审阅 | `dispatch` | 执行者提交，主控依据最新交付版本复核 |
+| 明确组队、独立验收或授权改代码 | `init` 与 `assign` | 集成候选、独立验证、主控收尾 |
+| 直接提问、主控自行检查、无人巡检 | 无需派发 | 不新建任务 |
+
+先按[共享技能](skills/herdr-swarm/SKILL.md)定位 Python 入口并查询 `workspaces` 和 `snapshot`。每次意图生成一次请求号。同一主控以同号和相同参数再次调用会返回原任务，修改参数会拒绝。遇到异常先读看板和操作记录。启动未确认时核对父级、投递和现场，按需使用 `takeover`、`reconcile`、`revive`，不另启一个执行者。
+
+Windows PowerShell 7，在已绑定的入口根终端运行。以下示例需要已登记的只读示例项目 swarm，会启动交互成员并使用模型。
+
+```powershell
+$ha = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME '.config/herdr-app' }
+$sw = Join-Path $ha 'mods/swarm/swarm.py'
+$py = (Get-Content -LiteralPath (Join-Path $ha 'mods/swarm/hub.json') -Raw | ConvertFrom-Json).python
+& $py -B -X utf8 $sw workspaces
+& $py -B -X utf8 $sw snapshot
+```
+
+```powershell
+$request = [guid]::NewGuid().ToString('N')
+$result = & $py -B -X utf8 $sw dispatch --bind-self --request-id $request --workspace-id swarm --agent agy --goal '只读核对终端回收条件，列出依据和未验证项' | ConvertFrom-Json
+if (!$result.ok) { throw $result.error.message }
+$sid = $result.data.swarm_id
+& $py -B -X utf8 $sw board --swarm $sid
+```
+
+执行者读取简报并确认消息后使用 `submit`，看板进入「待主控复核」。主控读完未读、核验结果并 `ack` 后执行 `decide`，明确选择通过或退回，附脱敏依据。每次交付都会生成新版本，旧版本不能审批。通过时才计入已完成。退回同一执行者，超过上限暂停。单人派发不自动确认知识、提升通用记忆或操作 Git。终端回收不删除任务。要撤销未完成任务，由原主控显式取消。
+
+可选运维角色 `ops_observer` 仅可选 agy 或 Codex，工作区必须在入口配置中明确授权为 `path = "."`、`access = "read"`。仅允许受托的只读 Herdr 检查，必须按当地运维规则核对目标并就地脱敏。它不授予额外机器权限，也不改变 CLI 的实际进程权限。
+
 ## 从消息到交付
 
 1. `registry.py` 从安装器写入的本机 `hub.json` 定位唯一 homeManager。项目按别名解析，指纹包含规范路径、目录身份、访问级别和全局策略。工作区登记只出现在入口的 `config.toml`。仅在已登记的同一工作区内派发。

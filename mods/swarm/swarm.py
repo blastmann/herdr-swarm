@@ -14,7 +14,7 @@ import time
 import uuid
 
 from board import (connect_db, data_home, insert_post, note, serialize_swarm_detail,
-                   validate_member_name)
+                   validate_member_name, workflow)
 import gitflow
 import journal
 import knowledge
@@ -45,10 +45,11 @@ def project(reg, sw):
     return reg.resolve(sw["workspace_id"], sw["mode"], sw["fingerprint"])
 
 
-def controller(db, sid, reg, workspace, mode, goal, title, t, base):
+def controller(db, sid, reg, workspace, mode, goal, title, t, base, *, dispatch=None):
     identity = core.key(t)
     agent = core.app(t)
-    db.execute("BEGIN IMMEDIATE")
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
     now = time.time()
     db.execute("""INSERT INTO swarms(swarm_id,workspace_id,fingerprint,mode,base_sha,space_id,
                   title,goal,coordinator_address,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
@@ -63,7 +64,53 @@ def controller(db, sid, reg, workspace, mode, goal, title, t, base):
         for item in knowledge.search(db,workspace.identity,goal):
             journal.event(db,sid,"recall","coordinator",f"#{item['id']} v{item['version']}")
     insert_post(db, sid, "coordinator", goal, "brief")
-    db.commit()
+    if dispatch is None:
+        db.commit()
+    else:
+        # The board, request identity and initial seat must appear together.
+        db.execute("INSERT INTO dispatches(sid,request_key,payload) VALUES(?,?,?)",(sid,*dispatch))
+        journal.event(db,sid,"dispatch","coordinator","单人只读派发，主控复核")
+
+
+def dispatch(reg, args):
+    """One read-only seat, same roster, launch, delivery and recovery as a team."""
+    parent = core.current()
+    core.check_controller(reg, parent)
+    ws = reg.resolve(args.workspace_id, "research")
+    goal = note(args.goal)
+    title = note(args.title or goal[:50])
+    args.name = validate_member_name(args.name)
+    args.brief = note(args.brief or goal)
+    require(re.fullmatch("[a-zA-Z0-9_-]{1,80}", args.request_id), "需要稳定的派发引用")
+    key = digest(json.dumps([core.key(parent), args.request_id]))
+    payload = digest(json.dumps([ws.identity,goal,title,args.name,args.agent,args.specialty,args.brief]))
+    # Serialize the first open of a new local DB as well as duplicate launches.
+    lock = data_home()/"runtime"/("dispatch-"+core.key(parent)+".lock")
+    with exclusive(lock, wait=10), connect_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        prior = db.execute("SELECT * FROM dispatches WHERE request_key=?", (key,)).fetchone()
+        if prior:
+            sw = query(db,prior["sid"])
+            project(reg,sw)
+            require(prior["payload"]==payload and sw["coordinator_address"]==core.key(parent),
+                    "派发引用已用于其他任务，请核对原记录")
+            return dict(swarm_id=sw["swarm_id"], workflow="dispatch", reused=True,
+                        status=sw["status"], review_status=sw["review_status"])
+        sid = "sw-" + uuid.uuid4().hex[:8]
+        controller(db,sid,reg,ws,"research",goal,title,parent,"",dispatch=(key,payload))
+        sw = query(db,sid)
+        argv = register_member(db,reg,sw,args)
+        with exclusive(data_home()/"runtime"/f"{sid}.ops", wait=10):
+            db.commit()
+            try:
+                bind_dispatcher(db,sid,reg,parent)
+            except Refused:
+                pause(db,sid,"调度器启动未确认，请核对后接管")
+                raise
+            reg.audit(sid,"coordinator","单人只读派发，主控已绑定。")
+            member = start_member(db,reg,sw,ws,parent,args.name,"worker",args.agent,argv)
+    return dict(swarm_id=sid,workspace_id=ws.id,mode="research",workflow="dispatch",
+                reused=False,board_open=reg.open_board and core.open_panel(parent,sid),**member)
 
 
 def begin(reg, args):
@@ -131,6 +178,8 @@ def snapshot(reg, sid=None):
             allowed[sw["swarm_id"]] = sw
             summary = {k: sw[k] for k in ("swarm_id","workspace_id","title","status","updated_at")}
             summary["swarmId"] = sw["swarm_id"]
+            summary.update(workflow=workflow(db,sw["swarm_id"]),review_status=sw["review_status"],
+                           candidate_sha=sw["candidate_sha"])
             summary["post_count"] = db.execute("SELECT count(*) FROM posts WHERE swarm_id=?", (sw["swarm_id"],)).fetchone()[0]
             summary["member_count"] = len(roster(db, sw["swarm_id"]))
             output["swarms"].append(summary)
@@ -181,17 +230,27 @@ def actor(db, sw, args):
     return m["name"], m["role"], t
 
 
-def add_member(db, reg, sw, ws, parent, args):
+def register_member(db, reg, sw, args):
     sid = sw["swarm_id"]
     name = validate_member_name(args.name)
     role = args.role
     require((name == "verifier") == (role == "verifier"), "验证者固定使用 verifier 名称")
     require(sw["review_status"] not in ("passed", "exhausted"), "本轮验收已结束")
     key,stage,spec = roles.select(reg,sw,args)
+    if spec["extends"]=="ops_observer":
+        ws = project(reg,sw)
+        require(ws.access=="read" and core.same_location(ws.root,reg.hub),
+                "运维观察员仅限显式注册为只读的入口目录")
+    if workflow(db,sid)=="dispatch":
+        require(sw["mode"]=="research" and role=="worker" and spec["extends"] in
+                ("researcher","planner","architect","reviewer","ops_observer"), "单人派发仅支持只读调查和审阅")
+        require(not db.execute("SELECT 1 FROM assignments WHERE sid=? AND active=1",(sid,)).fetchone(),
+                "单人派发已有执行者，无法追加席位")
     task = validate_member_name(args.task or name)
     argv = members.program(reg,sid,name,args.agent)
     brief = note(args.brief)
-    db.execute("BEGIN IMMEDIATE")
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
     rows = roster(db, sid)
     a = journal.run(db,sid)["attempt"]
     previous = next((m for m in rows if m["name"]==name),None)
@@ -220,8 +279,14 @@ def add_member(db, reg, sw, ws, parent, args):
                (sid,name,role,args.agent,args.agent,brief,"worktree" if sw["mode"] == "code" else "inherit",time.time()))
     journal.assign(db,sw,name,task,key,stage,spec,brief,source)
     insert_post(db, sid, "coordinator", brief, "brief", [name])
+    return argv
+
+
+def add_member(db, reg, sw, ws, parent, args):
+    name = validate_member_name(args.name)
+    argv = register_member(db,reg,sw,args)
     db.commit()
-    return start_member(db, reg, sw, ws, parent, name, role, args.agent, argv)
+    return start_member(db, reg, sw, ws, parent, name, args.role, args.agent, argv)
 
 
 def start_member(db, reg, sw, ws, parent, name, role, agent, argv, resume=False):
@@ -327,6 +392,61 @@ def publish(db,reg,sw,ws):
     return head
 
 
+def review_step(db,sid,post,status):
+    # Only backend transitions count in replay. A free-form handoff post isn't a submission.
+    db.execute("INSERT INTO review_steps(sid,attempt,seq,status) VALUES(?,?,?,?)",
+               (sid,journal.run(db,sid)["attempt"],post["seq"],status))
+
+
+def decide(db, sw, reg, args, role):
+    """Close or return the exact submission reviewed by the bound controller."""
+    sid = sw["swarm_id"]
+    require(role=="coordinator" and sw["mode"]=="research" and workflow(db,sid)=="dispatch",
+            "仅单人只读派发可由原主控复核，团队须独立验收")
+    require(sw["review_status"]=="awaiting_controller" and args.sha==sw["candidate_sha"],
+            "请读取最新的待复核交付")
+    evidence = note(args.evidence)
+    db.execute("BEGIN IMMEDIATE")
+    require(not db.execute("SELECT 1 FROM intents WHERE sid=? AND state='pending'",(sid,)).fetchone(),
+            "仍有待核实操作")
+    require(not db.execute("SELECT 1 FROM deliveries WHERE swarm_id=? AND state!='acked'",(sid,)).fetchone(),
+            "请先核实并确认所有未读消息")
+    workers = [m for m in roster(db,sid) if m["role"]=="worker" and m["lifecycle"]!="killed"]
+    require(len(workers)==1 and workers[0]["submitted"]==args.sha,"原交付已变化")
+    worker = workers[0]["name"]
+    passed = args.result=="pass"
+    attempts = sw["rounds"] + int(not passed)
+    exhausted = attempts > reg.max_review_rounds
+    outcome = "accepted" if passed else ("exhausted" if exhausted else "rework")
+    result = "主控复核通过" if passed else "主控退回"
+    journal.event(db,sid,"controller_review","coordinator",result+" · "+args.sha)
+    db.execute("UPDATE swarms SET review_status=?, rounds=? WHERE swarm_id=?", (outcome,attempts,sid))
+    if passed:
+        post = insert_post(db,sid,"coordinator",evidence,"done",notify=False)
+        review_step(db,sid,post,"done")
+        db.execute("UPDATE swarms SET status='completed' WHERE swarm_id=?",(sid,))
+        db.execute("""UPDATE tasks SET status='done',completed_seq=?,updated_at=?
+                      WHERE swarm_id=? AND member_name=? AND status='awaiting_controller'""",
+                   (post["seq"],time.time(),sid,worker))
+        journal.reflect(db,sid,"close",f"主控复核通过，返工 {attempts} 轮。"+evidence[:1400])
+        journal.checkpoint(db,query(db,sid),"coordinator","主控复核通过")
+    else:
+        db.execute("UPDATE members SET submitted='' WHERE swarm_id=? AND name=?",(sid,worker))
+        db.execute("UPDATE swarms SET candidate_sha='' WHERE swarm_id=?",(sid,))
+        db.execute("""UPDATE tasks SET status=?,completed_seq=0,updated_at=? WHERE swarm_id=?
+                      AND member_name=?""",("blocked" if exhausted else "in_progress",time.time(),sid,worker))
+        post = insert_post(db,sid,"coordinator",evidence,"decision",[worker],notify=not exhausted)
+        review_step(db,sid,post,"blocked" if exhausted else "in_progress")
+        eid = journal.event(db,sid,"rework","coordinator",evidence)
+        journal.reflect(db,sid,"rework",evidence,evidence=eid)
+        if exhausted:
+            pause(db,sid,"返工次数已达上限，等待人工决定")
+    db.commit()
+    for member in roster(db,sid):
+        reg.audit(sid,member["name"],f"{result}，交付版本 {args.sha[:12]}。详情见看板。")
+    return dict(swarm_id=sid,status=query(db,sid)["status"],review_status=outcome)
+
+
 def review_action(db, sw, ws, reg, args, name, role):
     sid, root = sw["swarm_id"], str(ws.root)
     mode = sw["mode"]
@@ -334,10 +454,29 @@ def review_action(db, sw, ws, reg, args, name, role):
     cmd = args.command
     candidate = sw["candidate_sha"]
     require(sw["review_status"] != "exhausted", "返工次数已达上限，请人工处理")
+    if cmd=="decide":
+        return decide(db,sw,reg,args,role)
+    single = workflow(db,sid)=="dispatch"
+    require(not single or cmd=="submit","单人派发提交后由主控通过 decide 复核")
     if cmd == "submit":
         require(role == "worker", "仅执行者可以提交交付")
         summary = note(args.summary)
         a = journal.assignment(db,sid,name)
+        if single:
+            require(sw["mode"]=="research" and a and not a["writes"],"单人派发只接受只读交付")
+            require(not db.execute("""SELECT 1 FROM deliveries WHERE swarm_id=? AND recipient=?
+                                      AND state!='acked'""",(sid,name)).fetchone(),"请先确认未读任务")
+            post = insert_post(db,sid,name,summary,"handoff",["coordinator"])
+            review_step(db,sid,post,"awaiting_controller")
+            version = digest(json.dumps([sid,post["seq"],name,summary]))
+            db.execute("UPDATE members SET submitted=? WHERE swarm_id=? AND name=?", (version,sid,name))
+            db.execute("""UPDATE swarms SET candidate_sha=?,review_status='awaiting_controller'
+                          WHERE swarm_id=?""",(version,sid))
+            db.execute("""UPDATE tasks SET status='awaiting_controller',completed_seq=0,updated_at=?
+                          WHERE swarm_id=? AND task_id=?""",(time.time(),sid,a["task_id"]))
+            journal.event(db,sid,"artifact",name,version)
+            journal.checkpoint(db,query(db,sid),name,"待主控复核")
+            return dict(**post,candidate_sha=version)
         head = gitflow.submit(root,storage(),ns,name,sw["base_sha"]) if a["writes"] else digest(summary)
         db.execute("UPDATE tasks SET status='done' WHERE swarm_id=? AND task_id=?",(sid,a["task_id"]))
         journal.event(db,sid,"artifact",name,head)
@@ -430,7 +569,7 @@ def command(reg, args):
             probe = p.returncode==0 and json.loads(p.stdout).get("ok") is True
         except (OSError,ValueError,Refused,subprocess.TimeoutExpired):
             pass
-        return dict(version="0.4.6",core=bool(core.HC),pi_sdk=probe,pi_enabled="pi" in reg.agents,
+        return dict(version="0.5.0",core=bool(core.HC),pi_sdk=probe,pi_enabled="pi" in reg.agents,
                     recycle=reg.recycle,
                     pi_request_limit=reg.pi_limit,
                     review=reg.nightly,roles=len(reg.roles),memory=reg.memory)
@@ -443,6 +582,8 @@ def command(reg, args):
         return {"agents": reg.agents}
     if cmd == "init":
         return begin(reg, args)
+    if cmd == "dispatch":
+        return dispatch(reg,args)
     if cmd == "snapshot":
         return snapshot(reg, args.swarm)
     sid = args.swarm
@@ -482,6 +623,7 @@ def command(reg, args):
                   FROM deliveries d JOIN posts p USING(swarm_id,seq)
                   WHERE d.swarm_id=? AND recipient=? AND d.state!='acked' ORDER BY p.seq""", (sid, name))]
             result = {k:sw[k] for k in ("status","goal","workspace_id","mode","candidate_sha","review_status","reason")}
+            result.update(workflow=workflow(db,sid),swarm_id=sid)
             unread = [p for p in unread if p["seq"]>run["after_seq"]]
             result.update(name=name,unread=unread,attempt=run["attempt"],budget=journal.budget(db,reg,sid))
             if seat:
@@ -529,6 +671,9 @@ def command(reg, args):
             return take_over(db,reg,sw,rows)
         name, role, t = actor(db,sw,args)
         journal.bind(db,sw,ws,reg)
+        if cmd in ("add","assign","revive") or (cmd=="set" and args.status=="active"):
+            require(not db.execute("SELECT 1 FROM intents WHERE sid=? AND state='pending'",(sid,)).fetchone(),
+                    "有未核实操作，请先核实原终端并 reconcile")
         if cmd=="reflect":
             require(sw["status"]!="archived","任务已归档")
             return journal.reflect(db,sid,"manual",args.summary,name)
@@ -561,8 +706,14 @@ def command(reg, args):
         if cmd in ("resume","fork","checkpoint","handoff","unblock"):
             require(role=="coordinator" and sw["status"] in ("active","paused"),"需要未结束的协作及主控")
             if cmd in ("resume","fork"):
+                if cmd=="fork" and workflow(db,sid)=="dispatch":
+                    require(sw["review_status"] not in ("awaiting_controller","exhausted"),
+                            "请先处理待复核交付或返工上限，不能用分叉重置复核")
                 upgrade_paused_dispatcher(db,sw,reg,rows)
-                return members.restore(db,sw,ws,rows,args,storage())
+                result = members.restore(db,sw,ws,rows,args,storage())
+                if cmd=="fork" and workflow(db,sid)=="dispatch":
+                    db.execute("UPDATE swarms SET rounds=? WHERE swarm_id=?",(sw["rounds"],sid))
+                return result
             if cmd=="checkpoint":
                 return journal.checkpoint(db,sw,name,note(args.summary))
             m = next((r for r in rows if r["name"]==args.name and r["role"]!="coordinator"),None)
@@ -575,6 +726,7 @@ def command(reg, args):
                 db.execute("UPDATE members SET delivery_error='' WHERE swarm_id=? AND name=?",(sid,m["name"]))
                 journal.event(db,sid,"resume",name,"Pi 额度恢复 · "+m["name"])
                 return {"paused":False}
+            require(workflow(db,sid)!="dispatch","单人派发需保留原席位，可用 revive 恢复")
             require(m["role"]=="worker" and seat,"只能交接执行席位")
             members.quiescent(db,sw,[m])
             seed = ""
@@ -609,6 +761,7 @@ def command(reg, args):
             require(role in ("coordinator","user"), "仅主控或用户可以暂停和继续")
             require(args.status == "paused" or sw["review_status"] != "exhausted", "返工上限已达到")
             if args.status=="active":
+                require(sw["dispatcher"],"调度器未绑定，请先核对现场并通过 takeover 接管")
                 upgrade_paused_dispatcher(db,sw,reg,rows)
             db.execute("UPDATE swarms SET status=?,reason='',updated_at=? WHERE swarm_id=?", (args.status,time.time(),sid))
             journal.event(db,sid,"status",name,args.status)
@@ -700,6 +853,21 @@ def parser():
     p.add_argument("--goal",required=True)
     p.add_argument("--title")
     p.add_argument("--mode",choices=("research","code"),default="research")
+    p = sub("dispatch", False)
+    p.add_argument("--bind-self",action="store_true",required=True)
+    p.add_argument("--request-id",required=True)
+    p.add_argument("--workspace-id",required=True)
+    p.add_argument("--agent",required=True,choices=roles.AGENTS)
+    p.add_argument("--name",default="worker")
+    p.add_argument("--specialty",default="researcher")
+    p.add_argument("--goal",required=True)
+    p.add_argument("--title")
+    p.add_argument("--brief")
+    p.set_defaults(role="worker",stage=None,task=None)
+    p = sub("decide")
+    p.add_argument("--sha",required=True)
+    p.add_argument("--result",choices=("pass","fail"),required=True)
+    p.add_argument("--evidence",required=True)
     for name in ("add","assign"):
         p = sub(name)
         p.add_argument("--name",required=True)

@@ -42,9 +42,59 @@ function findNode(node, id) {
   return null;
 }
 
-const REVIEW = { pending: "待提交", review: "验证中", passed: "已通过", rework: "需返工", exhausted: "返工次数已用尽" };
+const REVIEW = {
+  pending: "待提交",
+  review: "验证中",
+  awaiting_controller: "待主控复核",
+  passed: "已通过",
+  accepted: "已复核",
+  rework: "需返工",
+  exhausted: "返工次数已用尽",
+};
+const DISPATCH_REVIEW = {
+  pending: "待交付",
+  awaiting_controller: "待主控复核",
+  rework: "已退回",
+  exhausted: "已暂停 · 退回上限",
+  accepted: "已复核",
+};
 const STATUS = { active: "进行中", paused: "已暂停", completed: "已完成", archived: "已归档" };
 const CONTROL_HINT = "请通过当前 homeManager 主控 Skill 建群、启动或管理成员、写入文档及集成提交。干预请在看板公开发帖。";
+const DISPATCH_CONTROL_HINT = "请通过当前 homeManager 主控 Skill 发起派发、复核结果或退回重做。干预请在看板公开发帖。";
+
+function workflowKind(swarm) {
+  return swarm?.workflow === "dispatch" ? "dispatch" : "team";
+}
+
+function isDispatchSwarm(swarm) {
+  return workflowKind(swarm) === "dispatch";
+}
+
+function reviewBadgeMeta(c, swarm) {
+  const dispatch = isDispatchSwarm(swarm);
+  const rs = swarm?.review_status;
+  if (dispatch) {
+    if (rs === "awaiting_controller") return { label: "待主控复核", short: "待复核", color: c.amber, bg: c.amberSoft, detail: "已交付，请由主控复核" };
+    if (rs === "accepted") return { label: "已复核", short: "已复核", color: c.green, bg: c.greenSoft, detail: "主控复核已通过" };
+    if (rs === "rework") return { label: "已退回", short: "已退回", color: c.amber, bg: c.amberSoft, detail: "主控已退回，等待继续检查" };
+    if (rs === "exhausted") return { label: "已暂停 · 退回上限", short: "已停", color: c.danger, bg: c.amberSoft, detail: "退回次数已用尽，请由主控决定" };
+    return { label: DISPATCH_REVIEW[rs] || "待交付", short: "", color: c.muted, bg: c.cardRaised, detail: "单人只读检查中" };
+  }
+  if (rs === "passed" || rs === "accepted") return { label: REVIEW[rs], short: "已通过", color: c.green, bg: c.greenSoft, detail: "" };
+  if (rs === "awaiting_controller") return { label: REVIEW[rs], short: "待复核", color: c.amber, bg: c.amberSoft, detail: "" };
+  if (rs === "review") return { label: REVIEW[rs], short: "验证中", color: c.blue, bg: c.blueSoft, detail: "" };
+  if (rs === "rework") return { label: REVIEW[rs], short: "需返工", color: c.amber, bg: c.amberSoft, detail: "" };
+  if (rs === "exhausted") return { label: REVIEW[rs], short: "返工上限", color: c.danger, bg: c.amberSoft, detail: "" };
+  return { label: REVIEW[rs] || "未知", short: "", color: c.muted, bg: c.cardRaised, detail: "" };
+}
+
+function taskStatusMeta(c, status) {
+  if (status === "done") return { label: "已完成", dot: c.green, color: c.green, bg: c.greenSoft };
+  if (status === "awaiting_controller") return { label: "待主控复核", dot: c.amber, color: c.amber, bg: c.amberSoft };
+  if (status === "blocked") return { label: "待处理", dot: c.amber, color: c.amber, bg: c.amberSoft };
+  if (status === "in_progress") return { label: "进行中", dot: c.blue, color: c.blue, bg: c.blueSoft };
+  return { label: "待开始", dot: c.dim, color: c.dim, bg: c.cardRaised };
+}
 
 function displayText(value) {
   return String(value ?? "")
@@ -682,7 +732,16 @@ export default class SwarmPanel extends View {
         this.swarms = snap.swarms || [];
         this.workspaces = snap.workspaces || [];
         if (id && snap.active?.swarm?.swarm_id !== id) throw new Error("群不匹配");
-        this.detail = snap.active || null;
+        const active = snap.active ? { ...snap.active } : null;
+        if (active?.swarm && snap.activeSwarm && snap.activeSwarm.swarm_id === active.swarm.swarm_id) {
+          active.swarm = {
+            ...active.swarm,
+            workflow: active.swarm.workflow ?? snap.activeSwarm.workflow,
+            review_status: active.swarm.review_status ?? snap.activeSwarm.review_status,
+            candidate_sha: active.swarm.candidate_sha ?? snap.activeSwarm.candidate_sha,
+          };
+        }
+        this.detail = active;
         if (this.reap?.preview && !this.reapMatches(this.reap)) this.reap = null;
         if (this.detail?.swarm?.swarm_id) {
           this.selectedSwarmId = this.detail.swarm.swarm_id;
@@ -783,43 +842,94 @@ export default class SwarmPanel extends View {
 
   // Synthesize threads/tasks fallback if detail came from an older snapshot or synthetic mock
   resolvedThreadsAndTasks(members) {
+    const sw = this.detail?.swarm;
+    const dispatch = isDispatchSwarm(sw);
+    const normalizeThread = (th, allTasks) => {
+      const thTasks = Array.isArray(th.tasks) && th.tasks.length > 0
+        ? th.tasks
+        : allTasks.filter(tk => tk.thread_id === th.id);
+      const doneCount = thTasks.length ? thTasks.filter(tk => tk.status === "done").length : (th.done_count ?? 0);
+      const awaitingCount = thTasks.filter(tk => tk.status === "awaiting_controller").length;
+      const totalCount = thTasks.length || (th.total_count ?? 0);
+      let status = th.status || "pending";
+      if (thTasks.some(tk => tk.status === "blocked") || status === "blocked") {
+        status = "blocked";
+      } else if (awaitingCount > 0 || status === "awaiting_controller") {
+        status = "awaiting_controller";
+      } else if (totalCount > 0 && doneCount === totalCount) {
+        status = "done";
+      } else if (thTasks.some(tk => tk.status === "in_progress") || status === "active") {
+        status = "active";
+      } else {
+        status = "pending";
+      }
+      return {
+        ...th,
+        tasks: thTasks,
+        done_count: doneCount,
+        awaiting_count: awaitingCount,
+        total_count: totalCount,
+        status,
+      };
+    };
+
     if (Array.isArray(this.detail?.threads) && this.detail.threads.length > 0) {
       const tasks = Array.isArray(this.detail?.tasks) ? this.detail.tasks : [];
-      const summary = this.detail?.task_summary || {
-        done: tasks.filter(x => x.status === "done").length,
-        total: tasks.length,
-      };
-      return { threads: this.detail.threads, tasks, summary };
+      const threads = this.detail.threads.map(th => normalizeThread(th, tasks));
+      const done = tasks.length
+        ? tasks.filter(x => x.status === "done").length
+        : (this.detail?.task_summary?.done ?? 0);
+      const awaiting = tasks.filter(x => x.status === "awaiting_controller").length;
+      const total = tasks.length || (this.detail?.task_summary?.total ?? 0);
+      return { threads, tasks, summary: { done, awaiting, total } };
     }
+
     const nonCoord = members.filter(m => m.role !== "coordinator" && m.role !== "monitor");
-    const tasks = nonCoord.map(m => ({
-      id: `auto-${m.name}`,
-      thread_id: m.role === "verifier" ? "verification-gate" : "other",
-      title: truncateText(m.brief || m.last_summary || `@${m.name}`, 72),
-      member: m.name,
-      status: m.state === "blocked" ? "blocked" : m.state === "working" ? "in_progress" : m.lifecycle === "killed" ? "done" : "pending",
-      completed_seq: m.last_post_seq || 0,
-    }));
+    const existingTasks = Array.isArray(this.detail?.tasks) && this.detail.tasks.length > 0 ? this.detail.tasks : null;
+    const tasks = existingTasks || nonCoord.map(m => {
+      let status = m.state === "blocked" ? "blocked" : m.state === "working" ? "in_progress" : m.lifecycle === "killed" ? "done" : "pending";
+      if (dispatch) {
+        if (sw?.review_status === "awaiting_controller") status = "awaiting_controller";
+        else if (sw?.review_status === "accepted") status = "done";
+      }
+      return {
+        id: `auto-${m.name}`,
+        thread_id: !dispatch && m.role === "verifier" ? "verification-gate" : "other",
+        title: truncateText(m.brief || m.last_summary || `@${m.name}`, 72),
+        member: m.name,
+        status,
+        completed_seq: m.last_post_seq || 0,
+      };
+    });
     const threads = [];
-    const verifiers = nonCoord.filter(m => m.role === "verifier");
-    const workers = nonCoord.filter(m => m.role !== "verifier");
+    const verifiers = dispatch ? [] : nonCoord.filter(m => m.role === "verifier");
+    const workers = dispatch ? nonCoord : nonCoord.filter(m => m.role !== "verifier");
     if (workers.length) {
-      const wt = tasks.filter(tk => tk.thread_id === "other");
+      const wt = tasks.filter(tk => !verifiers.length || tk.thread_id !== "verification-gate");
       const done = wt.filter(tk => tk.status === "done").length;
+      const awaiting = wt.filter(tk => tk.status === "awaiting_controller").length;
       threads.push({
         id: "other",
         title: workers.length === 1 ? truncateText(workers[0].name, 36) : "其他任务",
-        description: `${workers.length} 名成员正在公开协作。`,
+        description: dispatch ? "单人只读检查任务。" : `${workers.length} 名成员正在公开协作。`,
         members: workers.map(w => w.name),
         tasks: wt,
         done_count: done,
+        awaiting_count: awaiting,
         total_count: wt.length,
-        status: wt.length > 0 && done === wt.length ? "done" : workers.some(w => w.state === "blocked") ? "blocked" : "active",
+        status: workers.some(w => w.state === "blocked")
+          ? "blocked"
+          : awaiting > 0
+          ? "awaiting_controller"
+          : wt.length > 0 && done === wt.length
+          ? "done"
+          : "active",
       });
     }
     if (verifiers.length) {
       const vt = tasks.filter(tk => tk.thread_id === "verification-gate");
       const done = vt.filter(tk => tk.status === "done").length;
+      const awaiting = vt.filter(tk => tk.status === "awaiting_controller").length;
       threads.push({
         id: "verification-gate",
         title: "最终验证",
@@ -827,14 +937,25 @@ export default class SwarmPanel extends View {
         members: verifiers.map(v => v.name),
         tasks: vt,
         done_count: done,
+        awaiting_count: awaiting,
         total_count: vt.length,
-        status: vt.length > 0 && done === vt.length ? "done" : verifiers.some(v => v.state === "blocked") ? "blocked" : "active",
+        status: verifiers.some(v => v.state === "blocked")
+          ? "blocked"
+          : awaiting > 0
+          ? "awaiting_controller"
+          : vt.length > 0 && done === vt.length
+          ? "done"
+          : "active",
       });
     }
     return {
       threads,
       tasks,
-      summary: { done: tasks.filter(x => x.status === "done").length, total: tasks.length },
+      summary: {
+        done: tasks.filter(x => x.status === "done").length,
+        awaiting: tasks.filter(x => x.status === "awaiting_controller").length,
+        total: tasks.length,
+      },
     };
   }
 
@@ -848,15 +969,35 @@ export default class SwarmPanel extends View {
     const latestPost = visiblePosts.length ? visiblePosts[visiblePosts.length - 1] : null;
     const memberMap = new Map(members.map(m => [m.name, m]));
     const { threads: baseThreads, tasks: baseTasks } = this.resolvedThreadsAndTasks(members);
+    const sw = this.detail?.swarm;
+    const steps = sw?.review_steps;
+    let replayState = null;
+    if (!isLive && isDispatchSwarm(sw) && steps?.length) {
+      replayState = "in_progress";
+      for (const step of steps) {
+        if (step.seq > curSeq) break;
+        replayState = step.status;
+      }
+    }
 
     const taskDoneAtSeq = tk => {
+      if (replayState) return replayState === "done";
       if (tk.status !== "done") return false;
       if (isLive) return true;
       const cseq = Number(tk.completed_seq || 0);
       return cseq > 0 ? cseq <= curSeq : curSeq >= maxSeq;
     };
 
+    const taskAwaitingAtSeq = tk => {
+      if (replayState) return replayState === "awaiting_controller";
+      if (tk.status !== "awaiting_controller") return false;
+      if (isLive) return true;
+      const cseq = Number(tk.completed_seq || 0);
+      return cseq > 0 ? cseq <= curSeq : curSeq >= maxSeq;
+    };
+
     const doneTotal = baseTasks.filter(taskDoneAtSeq).length;
+    const awaitingTotal = baseTasks.filter(taskAwaitingAtSeq).length;
     const taskTotal = baseTasks.length;
 
     // Map each member to its hex id ("coordinator" or thread.id)
@@ -867,6 +1008,7 @@ export default class SwarmPanel extends View {
     const threads = baseThreads.map(th => {
       const thTasks = th.tasks || baseTasks.filter(tk => tk.thread_id === th.id);
       const doneN = thTasks.filter(taskDoneAtSeq).length;
+      const awaitingN = thTasks.filter(taskAwaitingAtSeq).length;
       const totalN = thTasks.length || (th.total_count ?? 0);
       for (const mn of th.members || []) {
         memberHex.set(mn, th.id);
@@ -874,12 +1016,14 @@ export default class SwarmPanel extends View {
       const liveBlocked = isLive && (th.members || []).some(mn => memberMap.get(mn)?.state === "blocked");
       const liveWorking = isLive && (th.members || []).some(mn => memberMap.get(mn)?.state === "working");
       let status = "pending";
-      if (liveBlocked) status = "blocked";
+      if (liveBlocked || replayState === "blocked") status = "blocked";
+      else if (awaitingN > 0) status = "awaiting_controller";
       else if (totalN > 0 && doneN === totalN) status = "done";
       else if (liveWorking || visiblePosts.some(p => (th.members || []).includes(p.sender))) status = "active";
       return {
         ...th,
         done_count: doneN,
+        awaiting_count: awaitingN,
         total_count: totalN,
         status,
       };
@@ -952,6 +1096,7 @@ export default class SwarmPanel extends View {
       latestPost,
       threads,
       doneTotal,
+      awaitingTotal,
       taskTotal,
       edges,
       sentCount,
@@ -1225,6 +1370,8 @@ export default class SwarmPanel extends View {
 
   renderHeader(c, members) {
     const sw = this.detail?.swarm;
+    const dispatch = isDispatchSwarm(sw);
+    const review = sw ? reviewBadgeMeta(c, sw) : null;
     const isReplaying = this.replaySeq !== null;
     const isBlocked = members.some(m => m.state === "blocked");
     const docsCount = (this.detail?.docs?.handoffs?.length || 0) + (this.detail?.docs?.context_md ? 2 : 0);
@@ -1234,13 +1381,30 @@ export default class SwarmPanel extends View {
     return v_flex()
       .flex_none()
       .bg(c.bg)
-      // Row 1: Title + Live Indicator + Compact Utility Actions
+      // Row 1: Title + Workflow Badge + Live Indicator + Compact Utility Actions
       .child(
         h_flex()
           .h(46)
           .px(16)
           .gap(compactHdr ? 5 : 8)
           .items_center()
+          .when(Boolean(sw), el =>
+            el.child(
+              div()
+                .id("hdr-workflow-badge")
+                .px(6)
+                .h(19)
+                .rounded(5)
+                .flex_none()
+                .flex()
+                .items_center()
+                .bg(dispatch ? c.blueSoft : c.cardRaised)
+                .text_size(10.5)
+                .font_medium()
+                .text_color(dispatch ? c.blue : c.muted)
+                .child(dispatch ? "单人派发" : "团队")
+            )
+          )
           .child(
             div()
               .flex_1()
@@ -1265,7 +1429,8 @@ export default class SwarmPanel extends View {
           )
           .when(["active", "paused"].includes(sw?.status), el =>
             el.child(this.ghostBtn(c, "hdr-pause", sw.status === "paused" ? "继续" : "暂停",
-              "暂停或继续当前群", (_e, cx) => this.setSwarmStatus(sw.status === "paused" ? "active" : "paused", cx)))
+              dispatch ? "暂停或继续当前派发" : "暂停或继续当前群",
+              (_e, cx) => this.setSwarmStatus(sw.status === "paused" ? "active" : "paused", cx)))
           )
           .when(!compactHdr, el =>
             el.child(
@@ -1273,7 +1438,7 @@ export default class SwarmPanel extends View {
                 c,
                 "hdr-refresh",
                 svg("mods/swarm/refresh.svg").size(12.5),
-                "刷新群状态与交接文档",
+                "刷新状态与交接文档",
                 (_e, cx) => this.refresh(cx)
               )
             )
@@ -1288,7 +1453,7 @@ export default class SwarmPanel extends View {
                 .items_center()
                 .flex_none()
                 .cursor_pointer()
-                .tooltip(isReplaying ? "返回实时状态" : "实时群状态")
+                .tooltip(isReplaying ? "返回实时状态" : "实时状态")
                 .on_click((_e, cx) => {
                   if (this.replaySeq !== null) {
                     this.stopPlayback();
@@ -1301,7 +1466,7 @@ export default class SwarmPanel extends View {
                   div()
                     .size(7)
                     .rounded(4)
-                    .bg(isReplaying ? c.blue : isBlocked ? c.amber : c.green)
+                    .bg(isReplaying ? c.blue : isBlocked || sw.status === "paused" || (dispatch && ["awaiting_controller", "rework", "exhausted"].includes(sw.review_status)) ? c.amber : c.green)
                 )
                 .child(
                   div()
@@ -1319,12 +1484,62 @@ export default class SwarmPanel extends View {
       )
       .when(Boolean(sw), el => el.child(
         v_flex().px(16).pb(8).gap(4).text_size(12).text_color(c.muted)
-          .child(div().id("workspace-status").child(`项目 · ${displayText(sw.workspace_id || "未知")}   ·   ${STATUS[sw.status] || "未知"}`))
+          .child(
+            h_flex()
+              .id("workspace-status")
+              .gap(6)
+              .items_center()
+              .flex_wrap()
+              .child(div().child(`项目 · ${displayText(sw.workspace_id || "未知")}   ·   ${dispatch ? "单人只读派发" : "团队"}   ·   ${STATUS[sw.status] || "未知"}`))
+              .when(sw.status === "paused", row =>
+                row.child(
+                  div()
+                    .id("hdr-paused-pill")
+                    .px(6)
+                    .h(17)
+                    .rounded(4)
+                    .bg(c.amberSoft)
+                    .text_size(10.5)
+                    .font_semibold()
+                    .text_color(c.amber)
+                    .flex()
+                    .items_center()
+                    .child("已暂停")
+                )
+              )
+          )
           .when(sw.launch_permissions === "full", row => row.child(div().text_color(c.amber)
             .tooltip("仅新启动和恢复的成员生效，现有进程保持原权限")
             .child("新成员 · 完全访问，免工具审批")))
-          .child(div().id("candidate-status").tooltip(displayText(sw.candidate_sha || "暂无候选提交"))
-            .child(`${sw.mode === "research" ? "交付版本" : "候选提交"} · ${sw.candidate_sha?.slice(0, 12) || "暂无"}   验证 · ${REVIEW[sw.review_status] || "未知"}`))
+          .when(!dispatch, row =>
+            row.child(div().id("candidate-status").tooltip(displayText(sw.candidate_sha || "暂无候选提交"))
+              .child(`${sw.mode === "research" ? "交付版本" : "候选提交"} · ${sw.candidate_sha?.slice(0, 12) || "暂无"}   验证 · ${REVIEW[sw.review_status] || "未知"}`))
+          )
+          .when(dispatch && Boolean(review), row =>
+            row.child(
+              h_flex()
+                .id("dispatch-review-status")
+                .gap(6)
+                .items_center()
+                .flex_wrap()
+                .child(
+                  div()
+                    .px(6)
+                    .h(18)
+                    .rounded(4)
+                    .bg(review.bg)
+                    .text_size(11)
+                    .font_semibold()
+                    .text_color(review.color)
+                    .flex()
+                    .items_center()
+                    .child(review.label)
+                )
+                .when(Boolean(review.detail), d =>
+                  d.child(div().text_size(11.5).text_color(c.muted).child(review.detail))
+                )
+            )
+          )
           .when(Boolean(sw.reason), row => row.child(div().text_color(c.amber).child("待处理 · " + displayText(sw.reason))))
       ))
       .when(!this.boundSwarmId && this.swarms.length > (sw ? 1 : 0), el =>
@@ -1340,10 +1555,17 @@ export default class SwarmPanel extends View {
             .children(
               this.swarms.map(s => {
                 const on = s.swarm_id === sw?.swarm_id;
+                const sDispatch = isDispatchSwarm(s);
+                const sReview = reviewBadgeMeta(c, s);
+                const statusTag = s.status === "paused"
+                  ? { text: "已暂停", color: c.amber, bg: c.amberSoft }
+                  : sReview.short
+                  ? { text: sReview.short, color: sReview.color, bg: sReview.bg }
+                  : null;
                 return h_flex()
                   .id(`sw-pill-${s.swarm_id}`)
                   .h(22)
-                  .px(8)
+                  .px(7)
                   .gap(5)
                   .rounded(6)
                   .flex_none()
@@ -1356,8 +1578,38 @@ export default class SwarmPanel extends View {
                   .text_color(on ? c.fg : c.muted)
                   .hover(st => st.bg(c.cardHover))
                   .on_click((_e, cx) => this.selectSwarm(s.swarm_id, cx))
-                  .child(div().max_w(220).truncate().child(displayText(`${s.workspace_id} · ${s.title}`)))
-                  .child(div().text_size(10.5).text_color(c.dim).child(String(s.post_count)));
+                  .child(
+                    div()
+                      .px(4)
+                      .h(15)
+                      .rounded(3)
+                      .bg(sDispatch ? c.blueSoft : c.pillBg)
+                      .text_size(9.5)
+                      .font_medium()
+                      .text_color(sDispatch ? c.blue : c.muted)
+                      .flex()
+                      .items_center()
+                      .child(sDispatch ? "单人" : "团队")
+                  )
+                  .child(div().max_w(200).truncate().child(displayText(`${s.workspace_id} · ${s.title}`)))
+                  .when(Boolean(statusTag), st =>
+                    st.child(
+                      div()
+                        .px(4)
+                        .h(15)
+                        .rounded(3)
+                        .bg(statusTag.bg)
+                        .text_size(9.5)
+                        .font_medium()
+                        .text_color(statusTag.color)
+                        .flex()
+                        .items_center()
+                        .child(statusTag.text)
+                    )
+                  )
+                  .when(s.post_count != null, st =>
+                    st.child(div().text_size(10.5).text_color(c.dim).child(String(s.post_count)))
+                  );
               })
             )
         )
@@ -1681,9 +1933,12 @@ export default class SwarmPanel extends View {
 
   renderOverviewPane(c, members) {
     const sw = this.detail?.swarm;
+    const dispatch = isDispatchSwarm(sw);
+    const review = sw ? reviewBadgeMeta(c, sw) : null;
     const { threads, tasks, summary } = this.resolvedThreadsAndTasks(members);
     const { headline, subline } = splitGoalHeadline(displayText(sw?.title), displayText(sw?.goal));
-    const allTasksDone = summary.total > 0 && summary.done === summary.total;
+    const awaitingCount = summary.awaiting || 0;
+    const allTasksDone = summary.total > 0 && summary.done === summary.total && awaitingCount === 0;
     const memberMap = new Map(members.map(m => [m.name, m]));
 
     const teamList = members.filter(m => m.role === "coordinator" || m.lifecycle !== "killed");
@@ -1707,13 +1962,63 @@ export default class SwarmPanel extends View {
           .gap(7)
           .rounded(11)
           .border(1)
-          .border_color(c.border)
+          .border_color(dispatch && (sw?.review_status === "awaiting_controller" || sw?.review_status === "rework" || sw?.status === "paused") ? c.amber + "66" : c.border)
           .bg(c.card)
           .child(
             h_flex()
+              .gap(6)
               .items_center()
               .justify_between()
-              .child(div().text_size(11).font_medium().text_color(c.dim).child("目标"))
+              .child(
+                h_flex()
+                  .gap(6)
+                  .items_center()
+                  .child(div().text_size(11).font_medium().text_color(c.dim).child("目标"))
+                  .child(
+                    div()
+                      .px(6)
+                      .h(17)
+                      .rounded(4)
+                      .bg(dispatch ? c.blueSoft : c.cardRaised)
+                      .text_size(10)
+                      .font_medium()
+                      .text_color(dispatch ? c.blue : c.muted)
+                      .flex()
+                      .items_center()
+                      .child(dispatch ? "单人派发 · 只读检查" : "团队协作")
+                  )
+                  .when(dispatch && Boolean(review), x =>
+                    x.child(
+                      div()
+                        .id("overview-dispatch-status")
+                        .px(6)
+                        .h(17)
+                        .rounded(4)
+                        .bg(review.bg)
+                        .text_size(10)
+                        .font_semibold()
+                        .text_color(review.color)
+                        .flex()
+                        .items_center()
+                        .child(review.label)
+                    )
+                  )
+                  .when(sw?.status === "paused", x =>
+                    x.child(
+                      div()
+                        .px(6)
+                        .h(17)
+                        .rounded(4)
+                        .bg(c.amberSoft)
+                        .text_size(10)
+                        .font_semibold()
+                        .text_color(c.amber)
+                        .flex()
+                        .items_center()
+                        .child("已暂停")
+                    )
+                  )
+              )
               .child(
                 div()
                   .id("overview-open-docs")
@@ -1737,13 +2042,16 @@ export default class SwarmPanel extends View {
           .when(Boolean(subline), el =>
             el.child(div().text_size(13).line_height(1.45).text_color(c.muted).child(subline))
           )
+          .when(dispatch && Boolean(review?.detail), el =>
+            el.child(div().pt(2).text_size(11.5).text_color(review.color === c.muted ? c.dim : review.color).child(review.detail))
+          )
       )
       // 2. Tasks Done Accordion Card
       .child(
         v_flex()
           .rounded(11)
           .border(1)
-          .border_color(c.border)
+          .border_color(awaitingCount > 0 ? c.amber + "66" : c.border)
           .bg(c.card)
           .overflow_hidden()
           .child(
@@ -1767,20 +2075,37 @@ export default class SwarmPanel extends View {
                   .flex()
                   .items_center()
                   .justify_center()
-                  .bg(allTasksDone ? c.greenSoft : c.cardRaised)
+                  .bg(allTasksDone ? c.greenSoft : awaitingCount > 0 ? c.amberSoft : c.cardRaised)
                   .child(
                     allTasksDone
                       ? svg("mods/swarm/check.svg").size(12).text_color(c.green)
-                      : div().size(7).rounded(4).bg(summary.total > 0 ? c.blue : c.dim)
+                      : div().size(7).rounded(4).bg(awaitingCount > 0 ? c.amber : summary.total > 0 ? c.blue : c.dim)
                   )
               )
               .child(
                 h_flex()
-                  .gap(5)
+                  .gap(6)
                   .items_center()
+                  .flex_wrap()
                   .flex_1()
                   .child(div().text_size(13.5).font_semibold().text_color(c.fg).child(`${summary.done} / ${summary.total}`))
                   .child(div().text_size(13.5).text_color(c.muted).child("项任务已完成"))
+                  .when(awaitingCount > 0, x =>
+                    x.child(
+                      div()
+                        .id("overview-tasks-awaiting")
+                        .px(6)
+                        .h(18)
+                        .rounded(4)
+                        .bg(c.amberSoft)
+                        .text_size(11)
+                        .font_semibold()
+                        .text_color(c.amber)
+                        .flex()
+                        .items_center()
+                        .child(`${awaitingCount} 项待主控复核`)
+                    )
+                  )
               )
               .child(
                 svg(this.tasksExpanded ? "mods/swarm/chev-down.svg" : "mods/swarm/chev-down.svg")
@@ -1800,7 +2125,7 @@ export default class SwarmPanel extends View {
                 .children(
                   tasks.map(tk => {
                     const done = tk.status === "done";
-                    const blocked = tk.status === "blocked";
+                    const meta = taskStatusMeta(c, tk.status);
                     return h_flex()
                       .id(`overview-task-${tk.id}`)
                       .gap(8)
@@ -1810,9 +2135,24 @@ export default class SwarmPanel extends View {
                           .size(7)
                           .rounded(4)
                           .flex_none()
-                          .bg(done ? c.green : blocked ? c.amber : tk.status === "in_progress" ? c.blue : c.dim)
+                          .bg(meta.dot)
                       )
                       .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(done ? c.muted : c.fg).child(displayText(tk.title)))
+                      .when(tk.status === "awaiting_controller" || tk.status === "blocked", x =>
+                        x.child(
+                          div()
+                            .px(6)
+                            .h(18)
+                            .rounded(4)
+                            .bg(meta.bg)
+                            .text_size(10.5)
+                            .font_semibold()
+                            .text_color(meta.color)
+                            .flex()
+                            .items_center()
+                            .child(meta.label)
+                        )
+                      )
                       .when(Boolean(tk.member), x =>
                         x.child(
                           div()
@@ -1835,7 +2175,7 @@ export default class SwarmPanel extends View {
       // 3. Threads Section
       .when(threads.length > 0, el =>
         el
-          .child(div().pt(6).text_size(13.5).font_semibold().text_color(c.fg).child("任务组"))
+          .child(div().pt(6).text_size(13.5).font_semibold().text_color(c.fg).child(dispatch ? "派发任务" : "任务组"))
           .child(
             v_flex()
               .gap(10)
@@ -1843,9 +2183,10 @@ export default class SwarmPanel extends View {
                 threads.map(th => {
                   const isDone = th.status === "done";
                   const isBlocked = th.status === "blocked";
+                  const isAwaiting = th.status === "awaiting_controller";
                   const isActive = th.status === "active";
-                  const dotColor = isDone ? c.green : isBlocked ? c.amber : isActive ? c.blue : c.dim;
-                  const statusLabel = isDone ? "已完成" : isBlocked ? "待处理" : isActive ? "进行中" : "待处理";
+                  const dotColor = isDone ? c.green : isBlocked || isAwaiting ? c.amber : isActive ? c.blue : c.dim;
+                  const statusLabel = isDone ? "已完成" : isBlocked ? "待处理" : isAwaiting ? "待主控复核" : isActive ? "进行中" : "待处理";
                   const ratio = th.total_count > 0 ? Math.min(1, th.done_count / th.total_count) : 0;
                   const fillW = Math.max(ratio > 0 ? 4 : 0, Math.round(ratio * 28));
                   const expanded = this.expandedThreads.has(th.id);
@@ -1855,7 +2196,7 @@ export default class SwarmPanel extends View {
                     .id(`overview-thread-${th.id}`)
                     .rounded(11)
                     .border(1)
-                    .border_color(c.border)
+                    .border_color(isAwaiting ? c.amber + "66" : c.border)
                     .bg(c.card)
                     .overflow_hidden()
                     .child(
@@ -1876,7 +2217,22 @@ export default class SwarmPanel extends View {
                             .items_center()
                             .child(div().size(7).rounded(4).flex_none().bg(dotColor))
                             .child(div().min_w(0).truncate().text_size(14).font_semibold().text_color(c.fg).child(displayText(th.title)))
-                            .child(div().flex_none().text_size(12.5).text_color(c.dim).child(statusLabel))
+                            .child(
+                              isAwaiting
+                                ? div()
+                                    .flex_none()
+                                    .px(6)
+                                    .h(18)
+                                    .rounded(4)
+                                    .bg(c.amberSoft)
+                                    .text_size(10.5)
+                                    .font_semibold()
+                                    .text_color(c.amber)
+                                    .flex()
+                                    .items_center()
+                                    .child(statusLabel)
+                                : div().flex_none().text_size(12.5).text_color(isBlocked ? c.amber : c.dim).child(statusLabel)
+                            )
                             .child(div().flex_1())
                             .child(
                               h_flex()
@@ -1890,7 +2246,7 @@ export default class SwarmPanel extends View {
                                     .rounded(2)
                                     .bg(c.trackBg)
                                     .overflow_hidden()
-                                    .child(div().w(fillW).h(3.5).rounded(2).bg(isBlocked ? c.amber : c.green))
+                                    .child(div().w(fillW).h(3.5).rounded(2).bg(isBlocked || isAwaiting ? c.amber : c.green))
                                 )
                                 .child(div().text_size(12.5).text_color(c.muted).child(`${th.done_count}/${th.total_count}`))
                                 .child(
@@ -1921,7 +2277,7 @@ export default class SwarmPanel extends View {
                                 .child(image(memberAvatarPath(m, false)).w(22).h(22).rounded(5).flex_none())
                                 .child(div().text_size(12).font_medium().text_color(c.fg).child(`@${m.name}`))
                                 .child(div().text_size(11).text_color(c.dim).child(displayText(m.agent_label)))
-                                .when(Boolean(m.branch), b =>
+                                .when(!dispatch && Boolean(m.branch), b =>
                                   b.child(
                                     div()
                                       .px(5)
@@ -1981,7 +2337,7 @@ export default class SwarmPanel extends View {
           )
       )
       // 4. The team Section (Coordinator Queen Bee + Active heterogeneous members)
-      .child(div().pt(8).text_size(13.5).font_semibold().text_color(c.fg).child("团队"))
+      .child(div().pt(8).text_size(13.5).font_semibold().text_color(c.fg).child(dispatch ? "派发成员" : "团队"))
       .child(
         v_flex()
           .gap(10)
@@ -2261,7 +2617,7 @@ export default class SwarmPanel extends View {
                   this.kindFilter = this.kindFilter === "done" ? "all" : "done";
                   cx.notify();
                 })
-                .child("验证 / 完成")
+                .child(isDispatchSwarm(this.detail?.swarm) ? "交付 / 完成" : "验证 / 完成")
             )
             .children(
               members.map(m => {
@@ -2469,12 +2825,16 @@ export default class SwarmPanel extends View {
   }
 
   renderReap(c, plan) {
-    const policy = this.detail.swarm.recycle;
+    const sw = this.detail.swarm;
+    const dispatch = isDispatchSwarm(sw);
+    const policy = sw.recycle;
     const box = v_flex().flex_none().gap(6).p(10).rounded(8).bg(c.card).text_size(12).text_color(c.muted);
     if (policy?.enabled && Number.isFinite(policy.completed_minutes) && Number.isFinite(policy.paused_minutes)) {
-      box.child(`自动回收 · 群完成 ${policy.completed_minutes} 分钟后，暂停 ${policy.paused_minutes} 分钟后`);
+      box.child(`自动回收 · ${dispatch ? "派发" : "群"}完成 ${policy.completed_minutes} 分钟后，暂停 ${policy.paused_minutes} 分钟后`);
     } else if (policy?.enabled === false) box.child("自动回收已关闭");
-    box.child("仅关闭本群空闲成员，保留历史和工作树。未结束的群可在恢复后用 revive 重建成员。");
+    box.child(dispatch
+      ? "仅关闭本次派发空闲成员，保留历史记录。未结束的派发可在恢复后用 revive 重建成员。"
+      : "仅关闭本群空闲成员，保留历史和工作树。未结束的群可在恢复后用 revive 重建成员。");
     const pending = this.reap;
     if (!pending) return box.child(this.ghostBtn(c, "reap-all", "清理空闲终端", "预览本群可回收成员",
       (_e, cx) => this.runReap(plan, cx)));
@@ -2495,6 +2855,7 @@ export default class SwarmPanel extends View {
   }
 
   renderMemberCard(c, m, plan) {
+    const dispatch = isDispatchSwarm(this.detail?.swarm);
     const hovered = this.hoveredMember === m.name;
     const isKilled = m.lifecycle === "killed";
     const actionChip = (id, label, tip, fn, danger = false) =>
@@ -2599,7 +2960,7 @@ export default class SwarmPanel extends View {
                   .child(div().child(displayText(`${m.agent_label}${m.model ? ` · ${m.model}` : ""}`)))
                   .when(m.argv?.some(flag => flag.startsWith("--dangerously-")), el =>
                     el.child(div().text_color(c.amber).child("完全访问")))
-                  .when(m.workspace_mode === "worktree" && Boolean(m.branch), el =>
+                  .when(!dispatch && m.workspace_mode === "worktree" && Boolean(m.branch), el =>
                     el.child(
                       div()
                         .px(6)
@@ -2639,7 +3000,7 @@ export default class SwarmPanel extends View {
             )
             .child(actionChip(`act-handoff-${m.name}`, "交接文档", "查看交接记录", (_e, cx) => this.memberAction("handoff", m, cx)))
             .child(actionChip(`act-at-${m.name}`, "公开提及", "在公开看板提及", (_e, cx) => this.prefillMention(m.name, cx)))
-            .child(actionChip(`act-diff-${m.name}`, "Diff", "查看工作区差异", (_e, cx) => this.memberAction("diff", m, cx)))
+            .when(!dispatch, x => x.child(actionChip(`act-diff-${m.name}`, "Diff", "查看工作区差异", (_e, cx) => this.memberAction("diff", m, cx))))
             .when(reapTarget(m), x => x.child(actionChip(`act-reap-${m.name}`, "回收成员", "预览回收此成员的终端",
               (_e, cx) => this.runReap({ ...plan, name: m.name }, cx), true)))
         )
@@ -2679,7 +3040,7 @@ export default class SwarmPanel extends View {
       .bg(c.bg)
       .overflow_y_scrollbar()
       .when(Boolean(this.field("budget")), el => el.child(this.renderBudget(c)))
-      .child(div().text_size(12).text_color(c.muted).child(CONTROL_HINT))
+      .child(div().text_size(12).text_color(c.muted).child(isDispatchSwarm(this.detail?.swarm) ? DISPATCH_CONTROL_HINT : CONTROL_HINT))
       .child(this.renderReap(c, plan))
       .when(!members.length, el => el.child(div().child("暂无成员")))
       .when(unknown.length > 0, el => el.child(groupTitle("状态未知", unknown.length)).children(unknown.map(m => this.renderMemberCard(c, m, plan))))
@@ -2996,7 +3357,9 @@ export default class SwarmPanel extends View {
   }
 
   renderHiveCanvas(c, members, snap, logicalW) {
-    const { threads, doneTotal, taskTotal, justSentHexEdges, waitingHexEdges } = snap;
+    const { threads, doneTotal, awaitingTotal, taskTotal, justSentHexEdges, waitingHexEdges } = snap;
+    const sw = this.detail?.swarm;
+    const dispatch = isDispatchSwarm(sw);
     const memberMap = new Map(members.map(m => [m.name, m]));
     const visibleThreads = threads.slice(0, 6);
 
@@ -3028,7 +3391,8 @@ export default class SwarmPanel extends View {
     const shiftY = padY - minY;
 
     const hexNodes = [];
-    const coordDone = taskTotal > 0 && doneTotal === taskTotal;
+    const coordAwaiting = awaitingTotal > 0 || (this.replaySeq === null && dispatch && sw?.review_status === "awaiting_controller");
+    const coordDone = taskTotal > 0 && doneTotal === taskTotal && !coordAwaiting;
     const coordJustSent = justSentHexEdges.some(e => e.from === "coordinator" || e.to === "coordinator");
     const coordBlocked = members.some(m => m.role === "coordinator" && m.state === "blocked");
     const coordPos = {
@@ -3036,8 +3400,8 @@ export default class SwarmPanel extends View {
       cx: shiftX,
       cy: shiftY,
       isCoordinator: true,
-      fill: coordBlocked ? c.amberHexFill : coordDone ? c.greenHexFill : coordJustSent ? c.blueHexFill : c.hexFillIdle,
-      stroke: coordBlocked ? c.amber : coordJustSent && !coordDone ? c.blue : coordDone ? c.green : c.hexBorderIdle,
+      fill: coordBlocked || coordAwaiting ? c.amberHexFill : coordDone ? c.greenHexFill : coordJustSent ? c.blueHexFill : c.hexFillIdle,
+      stroke: coordBlocked || coordAwaiting ? c.amber : coordJustSent && !coordDone ? c.blue : coordDone ? c.green : c.hexBorderIdle,
     };
     hexNodes.push(coordPos);
 
@@ -3048,8 +3412,9 @@ export default class SwarmPanel extends View {
       const cy = shiftY + D * Math.sin(rad);
       const thJustSent = justSentHexEdges.some(e => e.from === th.id || e.to === th.id);
       const thWaiting = waitingHexEdges.some(e => e.from === th.id || e.to === th.id);
+      const thAwaiting = th.status === "awaiting_controller";
       const fill =
-        th.status === "blocked" || thWaiting
+        th.status === "blocked" || thAwaiting || thWaiting
           ? c.amberHexFill
           : thJustSent && th.status !== "done"
           ? c.blueHexFill
@@ -3057,7 +3422,7 @@ export default class SwarmPanel extends View {
           ? c.greenHexFill
           : c.hexFillIdle;
       const stroke =
-        th.status === "blocked"
+        th.status === "blocked" || thAwaiting
           ? c.amber
           : thJustSent
           ? c.blue
@@ -3170,6 +3535,15 @@ export default class SwarmPanel extends View {
               .text_size(compactHex ? 10 : 12)
               .text_color(c.muted)
               .child(`${doneTotal} / ${taskTotal} 已完成`)
+          )
+          .when(awaitingTotal > 0, el =>
+            el.child(
+              div()
+                .text_size(compactHex ? 9.5 : 10.5)
+                .font_semibold()
+                .text_color(c.amber)
+                .child(`待主控复核 ${awaitingTotal}`)
+            )
           );
       }
 
@@ -3235,8 +3609,8 @@ export default class SwarmPanel extends View {
             .child(
               div()
                 .text_size(compactHex ? 9.5 : 11.5)
-                .text_color(c.muted)
-                .child(`${th.done_count}/${th.total_count}`)
+                .text_color(th.status === "awaiting_controller" ? c.amber : c.muted)
+                .child(th.status === "awaiting_controller" ? `${th.done_count}/${th.total_count} · 待复核` : `${th.done_count}/${th.total_count}`)
             )
         )
         // Center/Bottom: Pixel Worker Bees + Optional +N Overflow
@@ -3458,12 +3832,12 @@ export default class SwarmPanel extends View {
         .bg(c.card)
         .border_t(1)
         .border_color(c.borderSubtle)
-        .child(div().size(7).rounded(4).bg(selectedThread.status === "done" ? c.green : c.blue))
+        .child(div().size(7).rounded(4).bg(selectedThread.status === "done" ? c.green : selectedThread.status === "awaiting_controller" || selectedThread.status === "blocked" ? c.amber : c.blue))
         .child(
           v_flex()
             .flex_1()
             .min_w(0)
-            .child(div().truncate().text_size(12.5).font_semibold().text_color(c.fg).child(`${displayText(selectedThread.title)} (${selectedThread.done_count}/${selectedThread.total_count})`))
+            .child(div().truncate().text_size(12.5).font_semibold().text_color(c.fg).child(`${displayText(selectedThread.title)} (${selectedThread.done_count}/${selectedThread.total_count}${selectedThread.status === "awaiting_controller" ? " · 待主控复核" : ""})`))
             .child(div().truncate().text_size(11.5).text_color(c.muted).child((selectedThread.members || []).map(n => `@${n}`).join(", ") || displayText(selectedThread.description)))
         )
         .when(Boolean(firstMember), el =>
@@ -3717,11 +4091,12 @@ export default class SwarmPanel extends View {
   renderEmptyState(c) {
     return v_flex().id("empty-swarm").flex_1().p(24).gap(12).justify_center().items_center()
       .child(image("mods/swarm/bee-queen.svg").size(58))
-      .child(div().font_semibold().text_color(c.fg).child(this.busy ? "正在读取协作群…" : this.selectedSwarmId ? "当前群不可用" : "暂无协作群"))
+      .child(div().font_semibold().text_color(c.fg).child(this.busy ? "正在读取协作看板…" : this.selectedSwarmId ? "当前协作项不可用" : "暂无派发或协作群"))
       .child(div().text_color(c.muted).child(CONTROL_HINT))
+      .child(div().text_size(12).text_color(c.dim).child("单人只读派发：通过主控说“找个人检查”即可创建，完成后由主控复核。"))
       .when(this.workspaces.length > 0, el => el.child(div().text_color(c.muted)
         .child("可用项目 · " + this.workspaces.map(w => displayText(w.id)).join("、"))))
-      .child(this.ghostBtn(c, "empty-refresh", "刷新", "重新读取已有群", (_e, cx) => this.refresh(cx)));
+      .child(this.ghostBtn(c, "empty-refresh", "刷新", "重新读取已有派发与协作群", (_e, cx) => this.refresh(cx)));
   }
 
   render() {
