@@ -14,6 +14,12 @@ native_hooks = false
 # Full access disables the CLI sandbox and routine approvals for new and revived members.
 cli_permissions = "inherit"
 
+# Applies only to Swarm member terminals. Archived groups and handoffs have no grace period.
+[swarm.recycle]
+enabled = true
+completed_minutes = 5
+paused_minutes = 30
+
 # Foreground Pi requests are counted without a cap by default.
 # To enable Pi, also add "pi" to allowed_agents above.
 [swarm.pi]

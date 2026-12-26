@@ -110,7 +110,9 @@ class Registry:
         require(isinstance(self.agents, list) and self.agents and all(
             a in ("codex", "agy", "pi") for a in self.agents), "仅支持 codex、agy、pi")
         from roles import options
+        from recycle import policy as recycle_policy
         options(self, cfg, opts)
+        self.recycle = recycle_policy(opts)
         self.open_board = opts.get("auto_open_board", True)
         require(type(self.open_board) is bool, "看板开关必须为布尔值")
         self.cli_permissions = opts.get("cli_permissions", "inherit")
@@ -121,7 +123,7 @@ class Registry:
             setattr(self, key, value)
         # This launch preference is read for each new process. It must not
         # invalidate existing groups or silently change a running CLI.
-        policy = {k:v for k,v in opts.items() if k not in {"cli_permissions","pi","review","memory_enabled","native_hooks"}}
+        policy = {k:v for k,v in opts.items() if k not in {"cli_permissions","pi","review","memory_enabled","native_hooks","recycle"}}
         if "allowed_agents" in policy:
             policy["allowed_agents"] = [a for a in policy["allowed_agents"] if a != "pi"]
         self.policy = json.dumps(policy, sort_keys=True)

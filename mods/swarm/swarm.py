@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import journal
 import knowledge
 import members
 import nightly
+import recycle
 import roles
 from registry import Registry, Refused, digest, require, local_path
 import terminals as core
@@ -85,7 +87,8 @@ def begin(reg, args):
 
 
 def pause(db, sid, reason):
-    db.execute("UPDATE swarms SET status='paused',reason=? WHERE swarm_id=? AND status='active'", (reason, sid))
+    db.execute("UPDATE swarms SET status='paused',reason=?,updated_at=? WHERE swarm_id=? AND status='active'",
+               (reason,time.time(),sid))
     journal.event(db,sid,"blocked","system",reason)
     db.commit()
 
@@ -141,7 +144,7 @@ def snapshot(reg, sid=None):
             meta = detail["swarm"]
             meta["launch_permissions"] = reg.cli_permissions
             meta.update(attempt=journal.run(db,sid)["attempt"],budget=journal.budget(db,reg,sid),
-                        review=nightly.status(db,reg))
+                        review=nightly.status(db,reg),recycle=reg.recycle)
             if journal.available(db):
                 meta["events"] = [dict(r) for r in db.execute(
                     "SELECT * FROM events WHERE sid=? ORDER BY id DESC LIMIT 500",(sid,))][::-1]
@@ -160,7 +163,7 @@ def snapshot(reg, sid=None):
 
 def actor(db, sw, args):
     # GUI exec has no HC_TERMINAL_ID. Agent commands must match the actual terminal binding.
-    if not os.environ.get("HC_TERMINAL_ID") and args.command in ("diff", "set", "post", "memory", "reflect"):
+    if not os.environ.get("HC_TERMINAL_ID") and args.command in ("diff", "set", "post", "memory", "reflect", "reap"):
         require(args.command != "post" or args.sender == "user", "无法确认发帖人")
         return "user", "user", None
     t = core.current()
@@ -249,7 +252,7 @@ def start_member(db, reg, sw, ws, parent, name, role, agent, argv, resume=False)
                                    (sid,binding)).fetchone(),"不得自行验收")
         flags = [] if agent=="pi" else core.permission_flags(agent, reg.cli_permissions)
         db.execute("""UPDATE members SET terminal_address=?,branch=?,argv_json=?,lifecycle='active',
-                    parked_turn=NULL,delivery_error='' WHERE swarm_id=? AND name=?""",
+                    parked_turn=NULL,killed_at=NULL,delivery_error='' WHERE swarm_id=? AND name=?""",
                    (binding,branch,json.dumps(flags),sid,name))
         db.execute("UPDATE assignments SET binding=? WHERE id=?",(binding,a["id"]))
         if resume:
@@ -427,7 +430,8 @@ def command(reg, args):
             probe = p.returncode==0 and json.loads(p.stdout).get("ok") is True
         except (OSError,ValueError,Refused,subprocess.TimeoutExpired):
             pass
-        return dict(version="0.4.5",core=bool(core.HC),pi_sdk=probe,pi_enabled="pi" in reg.agents,
+        return dict(version="0.4.6",core=bool(core.HC),pi_sdk=probe,pi_enabled="pi" in reg.agents,
+                    recycle=reg.recycle,
                     pi_request_limit=reg.pi_limit,
                     review=reg.nightly,roles=len(reg.roles),memory=reg.memory)
     if cmd == "workspaces":
@@ -446,6 +450,14 @@ def command(reg, args):
     if cmd == "daemon":
         from dispatcher import serve
         return serve(sid)
+    if cmd == "reap":
+        lock = exclusive(data_home()/"runtime"/f"{sid}.ops",wait=10) if args.apply else nullcontext()
+        with lock, connect_db(read=not args.apply) as db:
+            sw = query(db,sid)
+            _,role,_ = actor(db,sw,args)
+            require(role in ("user","coordinator"),"仅用户或主控可以回收成员")
+            return recycle.sweep(db,Registry(),sw,roster(db,sid),name=args.name,
+                                 apply=args.apply,ticket=args.ticket)
     if cmd in ("board","status","inbox","budget","trace") or cmd=="memory" and args.action=="search":
         with connect_db(read=True) as db:
             sw = query(db,sid)
@@ -503,10 +515,12 @@ def command(reg, args):
             core.check_controller(reg,t)
             require(core.key(t) == sw["coordinator_address"] and sw["status"] in ("paused","active"),
                     "仅原主控可结束未完成的协作")
-            db.execute("UPDATE swarms SET status='archived',reason='主控取消' WHERE swarm_id=?", (sid,))
+            db.execute("UPDATE swarms SET status='archived',reason='主控取消',updated_at=? WHERE swarm_id=?",
+                       (time.time(),sid))
+            journal.event(db,sid,"status","coordinator","archived")
             db.commit()
             for member in roster(db,sid):
-                reg.audit(sid,member["name"],"主控已取消，保留终端和工作区，未标记验证通过。")
+                reg.audit(sid,member["name"],"主控已取消，空闲终端按策略回收，保留工作区，未标记验证通过。")
             return {"status":"archived"}
         ws = project(Registry(),sw)
         rows = roster(db,sid)
@@ -532,14 +546,20 @@ def command(reg, args):
                 result["candidate_sha"] = publish(db,reg,sw,ws)
                 journal.settle(db,op)
             return result
-        if cmd in ("resume","fork","checkpoint","reconcile","handoff","unblock"):
+        if cmd=="reconcile":
+            require(role=="coordinator","需要原主控核实")
+            op = db.execute("SELECT * FROM intents WHERE sid=? AND id=? AND state='pending'",
+                            (sid,args.id)).fetchone()
+            require(op,"没有待核实操作")
+            if op["verb"]=="reap":
+                recycle.reconcile(db,sw,op)
+            else:
+                require(sw["status"] in ("active","paused"),"协作已结束")
+            journal.event(db,sid,"reconciled",name,f"#{args.id} · "+note(args.summary))
+            journal.settle(db,args.id,"checked")
+            return {"checked":True}
+        if cmd in ("resume","fork","checkpoint","handoff","unblock"):
             require(role=="coordinator" and sw["status"] in ("active","paused"),"需要未结束的协作及主控")
-            if cmd=="reconcile":
-                require(db.execute("SELECT 1 FROM intents WHERE sid=? AND id=? AND state='pending'",
-                                   (sid,args.id)).fetchone(),"没有待核实操作")
-                journal.event(db,sid,"reconciled",name,f"#{args.id} · "+note(args.summary))
-                journal.settle(db,args.id,"checked")
-                return {"checked":True}
             if cmd in ("resume","fork"):
                 upgrade_paused_dispatcher(db,sw,reg,rows)
                 return members.restore(db,sw,ws,rows,args,storage())
@@ -582,13 +602,15 @@ def command(reg, args):
                     "没有可查看的成员差异")
             member = "candidate" if args.member == "verifier" else args.member
             return gitflow.diff(str(ws.root),storage(),members.namespace(db,sid),member,sw["base_sha"])
-        require(sw["status"] in ("active", "paused"), "协作已结束")
+        # Allow an in-flight recipient to finish acknowledging its last delivery
+        # after cancellation. No new work or dispatch is authorized here.
+        require(sw["status"] in ("active", "paused") or cmd in ("ack","park"), "协作已结束")
         if cmd == "set":
             require(role in ("coordinator","user"), "仅主控或用户可以暂停和继续")
             require(args.status == "paused" or sw["review_status"] != "exhausted", "返工上限已达到")
             if args.status=="active":
                 upgrade_paused_dispatcher(db,sw,reg,rows)
-            db.execute("UPDATE swarms SET status=?,reason='' WHERE swarm_id=?", (args.status,sid))
+            db.execute("UPDATE swarms SET status=?,reason='',updated_at=? WHERE swarm_id=?", (args.status,time.time(),sid))
             journal.event(db,sid,"status",name,args.status)
             return {"status":args.status}
         if cmd == "ack":
@@ -599,6 +621,11 @@ def command(reg, args):
                     "消息编号不存在")
             db.execute("UPDATE members SET last_read_seq=max(last_read_seq,?),delivery_error='' WHERE swarm_id=? AND name=?",
                        (args.through,sid,name))
+            if count and role!="coordinator":
+                # A task may close before the member can explicitly park. Preserve
+                # the acknowledged turn without authorizing another delivery.
+                turn = t["turn"] + int(t["status"]["state"]=="working")
+                db.execute("INSERT OR REPLACE INTO member_turns(binding,turn) VALUES(?,?)",(core.key(t),turn))
             return {"acknowledged":count}
         if cmd == "park":
             # The root turn counter increments on leaving working, after this tool returns.
@@ -641,6 +668,10 @@ def parser():
     p.add_argument("--name",required=True)
     for name in ("snapshot","daemon","status","inbox","park","integrate","takeover","cancel","hook","budget"):
         sub(name)
+    p = sub("reap")
+    p.add_argument("--name")
+    p.add_argument("--apply",action="store_true")
+    p.add_argument("--ticket")
     p = sub("trace")
     p.add_argument("--after",type=int,default=0)
     p.add_argument("--attempt",type=int)

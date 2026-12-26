@@ -584,6 +584,127 @@ assert.equal(journal.pendingEdit, null);
 mockResponse = snapshot("B");
 await spawned.at(-1)(liveCx);
 
+// Reap requests only run against the fake host, including delayed responses.
+const [recycler, loadRecycler] = start();
+const recycleSnapshot = JSON.parse(snapshot("A").stdout).data;
+recycleSnapshot.active.swarm.recycle = { enabled: true, completed_minutes: 5, paused_minutes: 30 };
+mockResponse = response(recycleSnapshot);
+await loadRecycler(liveCx);
+recycler.switchTab("members", liveCx);
+recycler.hoveredMember = "api-worker";
+draw(recycler);
+assert.match(labels(), /自动回收.*5 分钟.*30 分钟/);
+assert.match(labels(), /revive/);
+assert(!find("act-reap-coordinator"));
+const hostActions = actions.length;
+const reapCx = { ...liveCx, stop_propagation() {} };
+const press = id => {
+  assert(find(id)?.click, "missing control " + id);
+  find(id).click({}, reapCx);
+  draw(recycler);
+};
+const finishReap = async (reply, args) => {
+  mockResponse = reply;
+  await spawned.at(-1)(liveCx);
+  assert.deepEqual(lastArgs(), args);
+  draw(recycler);
+};
+const groupArgs = ["reap", "--swarm", "A"];
+const oneArgs = [...groupArgs, "--name", "api-worker"];
+const preview = { ticket: "test-ticket", eligible: ["api-worker"], reclaimed: [],
+  skipped: [{ name: "verifier", reason: "仍在工作" }] };
+const applyArgs = ["--apply", "--ticket", preview.ticket];
+press("reap-all");
+await finishReap(response(preview), groupArgs);
+assert.match(labels(), /待回收.*@api-worker/);
+assert.match(labels(), /@verifier.*仍在工作/);
+assert(!labels().includes(preview.ticket));
+const canceled = find("reap-confirm").click;
+const beforeCancel = spawned.length;
+press("reap-cancel");
+canceled({}, reapCx);
+assert.equal(spawned.length, beforeCancel);
+
+for (const invalid of [{ eligible: [] }, { ticket: " " }, { eligible: ["coordinator"] }]) {
+  press("reap-all");
+  await finishReap(response({ ...preview, ...invalid }), groupArgs);
+  assert(!find("reap-confirm"));
+  if (find("reap-cancel")) press("reap-cancel");
+}
+press("act-reap-api-worker");
+await finishReap(response({ ...preview, eligible: ["verifier"] }), oneArgs);
+assert(!find("reap-confirm"));
+press("act-reap-api-worker");
+await finishReap(response(preview), oneArgs);
+const staleReap = find("reap-confirm").click;
+recycler.refresh(liveCx);
+const whileRefreshing = spawned.length;
+staleReap({}, reapCx);
+assert.equal(spawned.length, whileRefreshing);
+recycleSnapshot.active.members[1].terminal_address = "t13";
+await finishReap(response(recycleSnapshot), ["snapshot", "--swarm", "A"]);
+staleReap({}, reapCx);
+assert.equal(spawned.length, whileRefreshing);
+assert(!find("reap-confirm"));
+
+press("act-reap-api-worker");
+await finishReap(response(preview), oneArgs);
+const confirmOnce = find("reap-confirm").click;
+const beforeApply = spawned.length;
+press("reap-confirm");
+confirmOnce({}, reapCx);
+assert.equal(spawned.length, beforeApply + 1);
+await finishReap({ code: 1, stdout: '{"ok":false}' }, [...oneArgs, ...applyArgs]);
+assert.match(labels(), /过期/);
+confirmOnce({}, reapCx);
+assert.equal(spawned.length, beforeApply + 1);
+
+press("reap-all");
+await finishReap(response(preview), groupArgs);
+press("reap-confirm");
+await finishReap(response({ ...preview, reclaimed: ["api-worker"] }), [...groupArgs, ...applyArgs]);
+Object.assign(recycleSnapshot.active.members[1], { lifecycle: "stopped", delivery_error: "终端已回收，继续工作请用 revive" });
+await finishReap(response(recycleSnapshot), ["snapshot", "--swarm", "A"]);
+assert.match(labels(), /已回收.*@api-worker/);
+recycler.foldedRetired = false;
+press("reap-cancel");
+assert.equal(recycler.enrichedMembers()[1].state, "stopped");
+assert.match(labels(), /终端已回收，继续工作请用 revive/);
+assert(!find("act-reap-api-worker"));
+assert.equal(actions.length, hostActions);
+
+press("reap-all");
+mockResponse = new Promise(resolve => { resolveOld = resolve; });
+const latePreview = spawned.at(-1)(liveCx);
+recycler.selectSwarm("B", liveCx);
+recycler.selectSwarm("A", liveCx);
+resolveOld(response(preview));
+await latePreview;
+assert.equal(recycler.busy, true);
+await finishReap(snapshot("A"), ["snapshot", "--swarm", "A"]);
+assert(!find("reap-confirm"));
+assert(find("reap-all"));
+assert(!labels().includes("自动回收"));
+press("reap-all");
+await finishReap(response(preview), groupArgs);
+const otherTab = find("reap-confirm").click;
+recycler.switchTab("overview", liveCx);
+recycler.switchTab("members", liveCx);
+const afterSwitch = spawned.length;
+otherTab({}, reapCx);
+assert.equal(spawned.length, afterSwitch);
+draw(recycler);
+press("reap-all");
+await finishReap(response(preview), groupArgs);
+press("reap-confirm");
+const beforeDispatch = executions.length;
+recycler.detail.swarm.status = "paused";
+await spawned.at(-1)(liveCx);
+assert.equal(executions.length, beforeDispatch);
+assert.equal(recycler.busy, false);
+Object.assign(recycler.detail.members[1], { lifecycle: "stopped", delivery_error: "启动未确认" });
+assert.equal(recycler.enrichedMembers()[1].state, "blocked");
+
 const watches = [];
 sandbox.watchFolder = path => {
   watches.push(path);

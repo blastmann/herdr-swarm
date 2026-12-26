@@ -60,7 +60,7 @@ def check_controller(reg, t):
     require(same_location(cwd, reg.hub), "需从已绑定的入口目录启动主控")
 
 
-def live(swarm, rows):
+def live(swarm, rows, *, strict=False):
     # hc ls summaries omit creation time and the parent. Inspect only this run's children and root.
     parent = swarm["coordinator_address"]
     targets = {row["terminal_address"] for row in rows} | {parent, swarm["dispatcher"]}
@@ -73,6 +73,8 @@ def live(swarm, rows):
         try:
             t = hc("get", address)
         except Refused:
+            if strict:
+                raise Refused("无法确认终端状态", "unconfirmed")
             continue
         identity = key(t)
         if identity in targets and t["state"] == "live":

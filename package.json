@@ -1,6 +1,6 @@
 {
   "name": "herdr-swarm",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "type": "module",
   "description": "Interactive Codex, agy and Pi teams on a native Herdr board for Windows, macOS and Linux",
   "license": "MIT",

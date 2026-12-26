@@ -16,6 +16,7 @@ from swarm import pause, project, query, roster, storage
 import gitflow
 import journal
 import members
+import recycle
 
 
 def launcher_command(python, script, windows):
@@ -138,12 +139,29 @@ def deliver(db, sw, member, term, reg):
 
 def tick(db,sid,identity):
     sw = query(db,sid)
-    if sw["status"] in ("completed","archived"):
-        return False
     if not sw["dispatcher"]:
         return True
     if identity != sw["dispatcher"]:
         return False
+    # Stay alive after delivery only while there is a timer or a busy child.
+    # The same per-group lock serializes this with revive, handoff and resume.
+    if sw["status"]!="active" or db.execute("""SELECT 1 FROM members WHERE swarm_id=?
+            AND lifecycle='killed' AND terminal_address IS NOT NULL""",(sid,)).fetchone():
+        try:
+            with core.exclusive(data_home()/"runtime"/f"{sid}.ops",wait=0.2):
+                sw = query(db,sid)
+                if identity != sw["dispatcher"]:
+                    return False
+                result = recycle.sweep(db,Registry(),sw,roster(db,sid),automatic=True)
+                if sw["status"] in ("completed","archived"):
+                    return result["waiting"]
+        except Refused as exc:
+            if exc.code in ("busy","unconfirmed"):
+                return True
+            if sw["status"] in ("completed","archived"):
+                return False
+        except (OSError,gitflow.GitError):
+            return True
     try:
         rows = roster(db,sid)
         live = core.live(sw,rows)
@@ -203,7 +221,8 @@ def serve(sid):
                             break
                         if not tick(db,sid,identity):
                             break
-                    last,deadline = changed, time.monotonic() + 60
+                        status = query(db,sid)["status"]
+                    last,deadline = changed, time.monotonic() + (60 if status=="active" else 15)
                 # Only check the local SQLite commit pulse. Herdr events wake this immediately.
                 event.wait(0.75)
         finally:

@@ -55,6 +55,11 @@ function displayText(value) {
 const JOURNAL = { trace: "轨迹", memory: "记忆", reflection: "反思" };
 const TABS = ["overview", "board", "members", "graph", ...Object.keys(JOURNAL)];
 
+function reapTarget(member) {
+  return member?.name && member.name !== "coordinator" && member.role !== "coordinator"
+    && !["killed", "stopped"].includes(member.lifecycle) && member.state !== "stopped";
+}
+
 function needsStartupApproval(member) {
   return /启动待授权|待授权或启动未就绪|startup approval/i.test(member.delivery_error || "");
 }
@@ -377,6 +382,7 @@ export default class SwarmPanel extends View {
     // Members interactive state
     this.foldedRetired = true;
     this.hoveredMember = null;
+    this.reap = null;
 
     // Graph & Replay state
     this.replaySeq = null; // null = Live
@@ -629,7 +635,7 @@ export default class SwarmPanel extends View {
 
   async command(args) {
     const memory = args[0] === "memory" && ["forget", "correct", "approve"].includes(args[1]);
-    if (checking() || !(memory || ["snapshot", "post", "set", "diff", "reflect"].includes(args[0]))) throw new Error("操作不可用");
+    if (checking() || !(memory || ["snapshot", "post", "set", "diff", "reflect", "reap"].includes(args[0]))) throw new Error("操作不可用");
     const { python } = this.binding || await this.installation();
     const res = await exec(python, ["-X", "utf8", "-B", appHome() + "/mods/swarm/swarm.py", ...args]);
     const parsed = JSON.parse(res.stdout);
@@ -642,6 +648,7 @@ export default class SwarmPanel extends View {
     // Invalidate even A → B → A replies, including pending writes and Diff.
     this.generation++;
     this.selectedSwarmId = id;
+    this.reap = null;
     this.resetJournal();
     this.detail = this.diffSnapshot = this.drawer = null;
     this.busy = false;
@@ -676,6 +683,7 @@ export default class SwarmPanel extends View {
         this.workspaces = snap.workspaces || [];
         if (id && snap.active?.swarm?.swarm_id !== id) throw new Error("群不匹配");
         this.detail = snap.active || null;
+        if (this.reap?.preview && !this.reapMatches(this.reap)) this.reap = null;
         if (this.detail?.swarm?.swarm_id) {
           this.selectedSwarmId = this.detail.swarm.swarm_id;
           const posts = this.filteredPosts();
@@ -698,6 +706,7 @@ export default class SwarmPanel extends View {
       } catch {
         if (generation !== this.generation) return;
         this.detail = this.drawer = this.diffSnapshot = null;
+        this.reap = null;
         this.error = "无法读取当前群，请刷新或联系 homeManager 主控检查授权。";
       } finally {
         if (generation === this.generation) {
@@ -720,6 +729,8 @@ export default class SwarmPanel extends View {
       let state = m.state;
       if (m.lifecycle === "killed") {
         state = "killed";
+      } else if (m.lifecycle === "stopped" && m.delivery_error?.startsWith("终端已回收")) {
+        state = "stopped";
       } else if (m.delivery_error || state === "blocked") {
         state = "blocked";
       } else if (term) {
@@ -1055,6 +1066,7 @@ export default class SwarmPanel extends View {
     }
     if (e.key === "escape") {
       if (this.drawer) { this.drawer = null; cx.stop_propagation(); cx.notify(); return; }
+      if (this.reap) { this.reap = null; cx.stop_propagation(); cx.notify(); return; }
       if (this.pendingEdit) { this.cancelEdit(); cx.stop_propagation(); cx.notify(); return; }
       if (this.memberFilter || this.searchQuery) {
         this.memberFilter = "";
@@ -1383,6 +1395,7 @@ export default class SwarmPanel extends View {
   }
 
   switchTab(tab, cx) {
+    if (tab !== this.tab) this.reap = null;
     if (tab !== this.tab) this.cancelEdit();
     this.tab = tab;
     this.drawer = null;
@@ -2398,7 +2411,90 @@ export default class SwarmPanel extends View {
   // Tab 3: Members (Heterogeneous CLI Engines + Worktree Handoffs + Hot-Swap)
   // ---------------------------------------------------------------------------
 
-  renderMemberCard(c, m) {
+  reapState(members) {
+    const sw = this.detail?.swarm;
+    return JSON.stringify([sw?.status, sw?.attempt, sw?.updated_at, sw?.recycle, sw?.post_count, this.detail?.members,
+      members.map(m => [m.name, m.state, m.paneId])]);
+  }
+
+  reapMatches(plan) {
+    return plan.generation === this.generation && plan.id && plan.id === this.selectedSwarmId
+      && plan.id === this.detail?.swarm?.swarm_id && (!this.boundSwarmId || this.boundSwarmId === plan.id)
+      && plan.state === this.reapState(this.enrichedMembers());
+  }
+
+  runReap(plan, cx) {
+    const applying = Boolean(plan.preview);
+    const current = () => !checking() && this.isPanelShown() && this.tab === "members"
+      && !this.drawer && this.reapMatches(plan);
+    if (this.busy || !current() || (applying ? this.reap !== plan : this.reap)) return;
+    const targets = this.enrichedMembers().filter(reapTarget).map(m => m.name);
+    const allowed = name => targets.includes(name) && (!plan.name || plan.name === name);
+    if (plan.name && !allowed(plan.name)) return;
+    const args = ["reap", "--swarm", plan.id];
+    if (plan.name) args.push("--name", plan.name);
+    if (applying) args.push("--apply", "--ticket", plan.preview.ticket);
+
+    // Consume the confirmation before yielding to the host. Never retry a ticket.
+    const request = { applying };
+    this.reap = request;
+    this.busy = true;
+    this.error = "";
+    cx.notify();
+    cx.spawn(async cx => {
+      let refresh = false;
+      try {
+        if (this.reap !== request || !current()) return;
+        const data = await this.command(args);
+        refresh = applying;
+        if (this.reap !== request || !current()) return;
+        if (!Array.isArray(data.eligible) || !Array.isArray(data.reclaimed)
+            || !Array.isArray(data.skipped) || !data.skipped.every(s => typeof s?.name === "string" && typeof s.reason === "string")
+            || (!applying && (data.reclaimed.length || !data.eligible.every(allowed)
+              || (data.eligible.length && (typeof data.ticket !== "string" || !data.ticket.trim()))))) {
+          throw new Error("回收结果无效");
+        }
+        this.reap = applying ? { result: data } : { ...plan, preview: data };
+      } catch {
+        if (this.reap === request) this.error = "回收失败或预览已过期，请刷新后重新预览。";
+      } finally {
+        if (this.reap === request) this.reap = null;
+        if (plan.generation === this.generation) {
+          this.busy = false;
+          if (refresh) this.refresh(cx);
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  renderReap(c, plan) {
+    const policy = this.detail.swarm.recycle;
+    const box = v_flex().flex_none().gap(6).p(10).rounded(8).bg(c.card).text_size(12).text_color(c.muted);
+    if (policy?.enabled && Number.isFinite(policy.completed_minutes) && Number.isFinite(policy.paused_minutes)) {
+      box.child(`自动回收 · 群完成 ${policy.completed_minutes} 分钟后，暂停 ${policy.paused_minutes} 分钟后`);
+    } else if (policy?.enabled === false) box.child("自动回收已关闭");
+    box.child("仅关闭本群空闲成员，保留历史和工作树。未结束的群可在恢复后用 revive 重建成员。");
+    const pending = this.reap;
+    if (!pending) return box.child(this.ghostBtn(c, "reap-all", "清理空闲终端", "预览本群可回收成员",
+      (_e, cx) => this.runReap(plan, cx)));
+    const data = pending.result || pending.preview;
+    if (!data) return box.child(pending.applying ? "正在回收…" : "正在预览…");
+    const names = pending.result ? data.reclaimed : data.eligible;
+    box.child(div().text_color(c.fg).child((pending.result ? "已回收" : "本群待回收") + " · "
+      + (names.map(n => "@" + displayText(n)).join("、") || "无")));
+    for (const skip of data.skipped) box.child(`跳过 @${displayText(skip.name)} · ${displayText(skip.reason)}`);
+    const buttons = h_flex().gap(6).child(this.ghostBtn(c, "reap-cancel", pending.result ? "关闭" : "取消", "Esc",
+      (_e, cx) => { if (this.reap === pending) { this.reap = null; cx.notify(); } }));
+    if (pending.preview && names.length) {
+      if (!this.reapMatches(pending)) box.child("状态已变化，请取消后重新预览。");
+      else if (!this.busy) buttons.child(this.ghostBtn(c, "reap-confirm", "确认回收", "仅回收预览中的成员",
+        (_e, cx) => this.runReap(pending, cx), true));
+    }
+    return box.child(buttons);
+  }
+
+  renderMemberCard(c, m, plan) {
     const hovered = this.hoveredMember === m.name;
     const isKilled = m.lifecycle === "killed";
     const actionChip = (id, label, tip, fn, danger = false) =>
@@ -2440,7 +2536,7 @@ export default class SwarmPanel extends View {
         cx.notify();
       })
       .on_click((_e, cx) => {
-        if (m.terminal_address && !isKilled) {
+        if (m.terminal_address && !isKilled && m.state !== "stopped") {
           this.memberAction("peek", m, cx);
         } else {
           this.memberFilter = m.name;
@@ -2523,7 +2619,7 @@ export default class SwarmPanel extends View {
           )
       )
       .when(Boolean(m.delivery_error), el => el.child(div().pl(44).text_size(12).text_color(c.amber)
-        .child("待处理 · " + displayText(m.delivery_error))))
+        .child((m.state === "stopped" ? "" : "待处理 · ") + displayText(m.delivery_error))))
       .when(Boolean(m.specialty || m.stage || m.task_id || m.budget_paused), el => el.child(this.memberProfile(c, m)))
       .when(Boolean(m.last_summary), el =>
         el.child(div().pl(44).truncate().text_size(12.2).text_color(c.muted).child(displayText(m.last_summary)))
@@ -2544,11 +2640,16 @@ export default class SwarmPanel extends View {
             .child(actionChip(`act-handoff-${m.name}`, "交接文档", "查看交接记录", (_e, cx) => this.memberAction("handoff", m, cx)))
             .child(actionChip(`act-at-${m.name}`, "公开提及", "在公开看板提及", (_e, cx) => this.prefillMention(m.name, cx)))
             .child(actionChip(`act-diff-${m.name}`, "Diff", "查看工作区差异", (_e, cx) => this.memberAction("diff", m, cx)))
+            .when(reapTarget(m), x => x.child(actionChip(`act-reap-${m.name}`, "回收成员", "预览回收此成员的终端",
+              (_e, cx) => this.runReap({ ...plan, name: m.name }, cx), true)))
         )
       );
   }
 
   renderMembersPane(c, members) {
+    const plan = { id: this.detail.swarm.swarm_id, generation: this.generation, state: this.reapState(members) };
+    if (this.reap) return v_flex().id("reap-scroll").flex_1().min_h(0).p(16).overflow_y_scrollbar()
+      .child(this.renderReap(c, plan));
     const coord = members.filter(m => m.role === "coordinator" && m.lifecycle !== "killed");
     const active = members.filter(m => m.role !== "coordinator" && m.lifecycle !== "killed" && (m.state === "working" || m.state === "blocked"));
     const standing = members.filter(m => m.role !== "coordinator" && m.lifecycle !== "killed" && m.state === "waiting");
@@ -2579,11 +2680,12 @@ export default class SwarmPanel extends View {
       .overflow_y_scrollbar()
       .when(Boolean(this.field("budget")), el => el.child(this.renderBudget(c)))
       .child(div().text_size(12).text_color(c.muted).child(CONTROL_HINT))
+      .child(this.renderReap(c, plan))
       .when(!members.length, el => el.child(div().child("暂无成员")))
-      .when(unknown.length > 0, el => el.child(groupTitle("状态未知", unknown.length)).children(unknown.map(m => this.renderMemberCard(c, m))))
-      .when(coord.length > 0, el => el.child(groupTitle("协调者", coord.length)).children(coord.map(m => this.renderMemberCard(c, m))))
-      .when(active.length > 0, el => el.child(groupTitle("进行中", active.length)).children(active.map(m => this.renderMemberCard(c, m))))
-      .when(standing.length > 0, el => el.child(groupTitle("待命", standing.length)).children(standing.map(m => this.renderMemberCard(c, m))))
+      .when(unknown.length > 0, el => el.child(groupTitle("状态未知", unknown.length)).children(unknown.map(m => this.renderMemberCard(c, m, plan))))
+      .when(coord.length > 0, el => el.child(groupTitle("协调者", coord.length)).children(coord.map(m => this.renderMemberCard(c, m, plan))))
+      .when(active.length > 0, el => el.child(groupTitle("进行中", active.length)).children(active.map(m => this.renderMemberCard(c, m, plan))))
+      .when(standing.length > 0, el => el.child(groupTitle("待命", standing.length)).children(standing.map(m => this.renderMemberCard(c, m, plan))))
       .when(retired.length > 0, el =>
         el
           .child(
@@ -2601,7 +2703,7 @@ export default class SwarmPanel extends View {
               .child(`已停止 / 已退出 ${this.foldedRetired ? "▸" : "▾"}`)
               .child(String(retired.length))
           )
-          .when(!this.foldedRetired, x => x.children(retired.map(m => this.renderMemberCard(c, m))))
+          .when(!this.foldedRetired, x => x.children(retired.map(m => this.renderMemberCard(c, m, plan))))
       );
   }
 

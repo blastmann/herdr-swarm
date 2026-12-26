@@ -153,6 +153,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_parent ON swarms(coordinator_address)
     WHERE status IN ('active','paused');
 CREATE INDEX IF NOT EXISTS idx_swarms_space ON swarms(space_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_members_terminal ON members(terminal_address);
+CREATE TABLE IF NOT EXISTS member_turns(
+    binding TEXT PRIMARY KEY, turn INTEGER NOT NULL
+);
 """
 
 @contextmanager
