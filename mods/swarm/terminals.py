@@ -333,6 +333,16 @@ def send(t, text, parked_turn):
     return run([HC, "send", "--json", *args, t["address"], text], 80)
 
 
+def read_screen(address, timeout=15):
+    require(isinstance(address, str) and address and "/" not in address, "只能读取本机终端屏幕")
+    return hc("read", "--lines", "0", address, timeout=timeout)
+
+
+def send_enter(address, timeout=15):
+    require(isinstance(address, str) and address and "/" not in address, "只能向本机终端发送按键")
+    return hc("keys", address, "enter", timeout=timeout)
+
+
 @contextmanager
 def exclusive(path, wait=0):
     """Hold a single byte in a stable lock file. Closing releases it on either platform."""

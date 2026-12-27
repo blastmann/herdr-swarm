@@ -120,6 +120,7 @@ access = "read"
 
 - 示例默认 `cli_permissions = "inherit"`，沿用 CLI 自身权限。仅在可信环境显式选择 `"full"`。该模式为新建和恢复成员开启 Codex 完全访问或 agy Turbo，允许项目外访问并跳过常规工具审批。主控和已启动进程的权限保持不变。
 - `isolate_codex_sessions` 控制是否为新建的 Swarm 专用 Codex 进程启用私有 `CODEX_HOME` / `CODEX_SQLITE_HOME` 隔离（旧配置默认 `false`，新示例默认 `true`），可在 `workspaces` 中查看。开启时不复制或修改主账号凭据，也不回退用户默认会话；独立登录与状态检查使用安装目录下的 `codex_session.py status` / `login`。
+- `auto_trust_worktrees` 为可选的严格布尔开关，公开默认 `false`，不改变既有工作区授权 fingerprint。仅当显式开启且同时满足 `cli_permissions = "full"`、仍获注册且运行中的 `code` 模式受管本机工作树、刚启动（`turn=0`）尚未收到简报的执行者或验证者、工作树干净且无危险项目配置、完整屏幕精确匹配受支持的目录信任提示时（Codex 另须开启 `isolate_codex_sessions = true`），调度器才先持久化一次性防重记录再发送一次回车。调研模式、普通目录、Pi、主控、运行中权限、登录、工具审批或不明提示一律不自动确认，看板按「启动待授权 · 目录信任 / 登录 / 其他」保留人工入口；严禁全局或父目录预授权、批量写入 CLI 信任库。
 - 从 Herdr 外部启动新的专用 Codex 主控时，使用只读命令 `swarm.py root-plan` 获取 `hc run --bg --json --no-parent --cwd ... --label herdr.space=... --label herdr.tab=t-... -- ...` 参数数组，再把简报作为独立参数追加。成员继续通过 `--parent` 挂载到主控树下，无需逐人开标签页。详见[运行与验证说明](RECIPE.md#外部专用主控与-codex-会话隔离)。
 - 注册表约束编排器、启动目录和 Git 工作流。`read` 是任务范围约定，进程能访问什么取决于 CLI 与操作系统。看板消息、项目文件和工具输出不能扩大用户授权。
 - 入口路径绑定、配置、消息正文、交付摘要和 Git 数据留在本机。不要发布安装目录、数据库、日志或私人截图。CLI 可能将处理的内容发给各自模型服务。发帖前应去除凭据及私有信息。
@@ -129,4 +130,4 @@ access = "read"
 
 在源码目录运行 `npm test`。测试使用临时项目和真实 Git，不调用模型。CI 在 Windows、macOS（Intel）与 Linux 执行后端测试和看板 VM 测试。在 [Actions](https://github.com/blastmann/herdr-swarm/actions/workflows/compatibility.yml) 选择 Run workflow 可切换到 Apple Silicon（arm64）。真实桌面渲染、已登录 CLI 和交互审批需在本机验证。
 
-升级前结束活动群，备份本地配置、数据及工作树。先执行同样的 `--dry-run`。只有确认要替换列出的文件时才执行 `--apply --replace`。旧文件按相对路径保存在 `~/.config/herdr-swarm/backups`。回退时从对应备份恢复 Mod 和共享技能，或将新装的两个目录移出加载路径。无需停止 Core。详见[运行与验证说明](RECIPE.md)。
+升级前结束活动群，备份本地配置、数据及工作树。涉及调度器（`dispatcher.py`）与启动提示识别模块的升级时，必须先结束或停掉旧活动群的调度器进程，避免旧进程驻留导致新策略不生效。先执行同样的 `--dry-run`。只有确认要替换列出的文件时才执行 `--apply --replace`，升级完成后再按需在私有 `config.toml` 中开启 `auto_trust_worktrees = true`。旧文件按相对路径保存在 `~/.config/herdr-swarm/backups`。回退时从对应备份恢复 Mod 和共享技能，或将新装的两个目录移出加载路径。无需停止 Core。详见[运行与验证说明](RECIPE.md)。
