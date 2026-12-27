@@ -34,6 +34,54 @@ $sid = $result.data.swarm_id
 
 可选运维角色 `ops_observer` 仅可选 agy 或 Codex，工作区必须在入口配置中明确授权为 `path = "."`、`access = "read"`。仅允许受托的只读 Herdr 检查，必须按当地运维规则核对目标并就地脱敏。它不授予额外机器权限，也不改变 CLI 的实际进程权限。
 
+## 外部专用主控与 Codex 会话隔离
+
+已有成员终端通过 `--parent` 和 Swarm 标签直接挂在主控下，Herdr 原生助手视图默认可见，无需逐人开标签页。若要从 Herdr 外部启动新的专用 Codex 主控并让它出现在 Herdr 代理树中，使用只读命令 `root-plan`：
+
+1. **派工前核查**：在 Herdr 外部（未设置 `HC_TERMINAL_ID`）执行 `workspaces`，核对工作区别名、`codex` 授权与 `isolate_codex_sessions` 开关。若已开启隔离，先运行 `codex_session.py status --json` 核查隔离登录状态；未登录时运行 `codex_session.py login` 完成独立交互登录，不回退普通会话，也不动主账号凭据与全局配置。
+2. **只读生成计划**：运行 `swarm.py root-plan`。后端会校验外部调用（拒绝成员、活跃根或伪造 `HC_TERMINAL_ID`）、Codex 授权与绑定入口目录，并按以下规则决定挂载空间与确定性：
+   - 仅依据 `herdr-app ls` 本机空间与 `hc get` 可验证入口根目录的唯一匹配选择现有空间，不使用显示名称或焦点。
+   - 若无可见窗口或无可见空间，保持 Core 可用：存在唯一已核实的本地根 `herdr.space` 标签时沿用该空间，否则使用由绑定 `hub` 脱敏计算的稳定专用 Swarm 空间（`s-swarm-...`），存在歧义时同样回退到该专用空间以避免误挂载。
+   - 始终生成新的随机 `herdr.tab=t-<32位hex>`，不复用用户标签页。
+   - 输出 `data.argv` 末尾不含简报，调用方按独立参数追加，支持含空格与中文路径。
+3. **派工后核查**：执行后用 `hc get <address> --json` 核对无父级、`state == "live"`、挂载标签与入口目录，再通过 `snapshot` 跟踪群状态和成员父子树。汇报时去除机器清单与本机路径。
+
+Windows PowerShell 7（外部调用示例）：
+
+```powershell
+$ha = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME '.config/herdr-app' }
+$sw = Join-Path $ha 'mods/swarm/swarm.py'
+$cs = Join-Path $ha 'mods/swarm/codex_session.py'
+$py = (Get-Content -LiteralPath (Join-Path $ha 'mods/swarm/hub.json') -Raw | ConvertFrom-Json).python
+$ws = & $py -B -X utf8 $sw workspaces | ConvertFrom-Json
+if (!$ws.ok) { throw $ws.error.message }
+if ($ws.data.isolate_codex_sessions) {
+    $st = & $py -B -X utf8 $cs status --json | ConvertFrom-Json
+    if (!$st.ok -or !$st.data.logged_in) {
+        throw 'Swarm 专用 Codex 尚未登录，请先运行 codex_session.py login 完成独立交互登录'
+    }
+}
+$plan = & $py -B -X utf8 $sw root-plan | ConvertFrom-Json
+if (!$plan.ok) { throw $plan.error.message }
+$argv = @($plan.data.argv) + @('只读核查指定项目并汇报证据')
+$res = & $argv[0] $argv[1..($argv.Length - 1)] | ConvertFrom-Json
+hc get $res.address --json
+```
+
+macOS / Linux（外部调用示例）：
+
+```sh
+ha="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+sw="$ha/mods/swarm/swarm.py"
+cs="$ha/mods/swarm/codex_session.py"
+py="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["python"])' "$ha/mods/swarm/hub.json")"
+"$py" -B -X utf8 "$sw" workspaces | "$py" -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") else 1)' || exit 1
+if "$py" -B -X utf8 "$sw" workspaces | "$py" -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["data"].get("isolate_codex_sessions") else 1)'; then
+    "$py" -B -X utf8 "$cs" status --json | "$py" -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") and d.get("data",{}).get("logged_in") else 1)' || { echo "Swarm 专用 Codex 尚未登录，请先运行 codex_session.py login 完成独立交互登录" >&2; exit 1; }
+fi
+"$py" -B -X utf8 "$sw" root-plan
+```
+
 ## 从消息到交付
 
 1. `registry.py` 从安装器写入的本机 `hub.json` 定位唯一 homeManager。项目按别名解析，指纹包含规范路径、目录身份、访问级别和全局策略。工作区登记只出现在入口的 `config.toml`。仅在已登记的同一工作区内派发。

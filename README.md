@@ -119,6 +119,8 @@ access = "read"
 ## 权限与隐私
 
 - 示例默认 `cli_permissions = "inherit"`，沿用 CLI 自身权限。仅在可信环境显式选择 `"full"`。该模式为新建和恢复成员开启 Codex 完全访问或 agy Turbo，允许项目外访问并跳过常规工具审批。主控和已启动进程的权限保持不变。
+- `isolate_codex_sessions` 控制是否为新建的 Swarm 专用 Codex 进程启用私有 `CODEX_HOME` / `CODEX_SQLITE_HOME` 隔离（旧配置默认 `false`，新示例默认 `true`），可在 `workspaces` 中查看。开启时不复制或修改主账号凭据，也不回退用户默认会话；独立登录与状态检查使用安装目录下的 `codex_session.py status` / `login`。
+- 从 Herdr 外部启动新的专用 Codex 主控时，使用只读命令 `swarm.py root-plan` 获取 `hc run --bg --json --no-parent --cwd ... --label herdr.space=... --label herdr.tab=t-... -- ...` 参数数组，再把简报作为独立参数追加。成员继续通过 `--parent` 挂载到主控树下，无需逐人开标签页。详见[运行与验证说明](RECIPE.md#外部专用主控与-codex-会话隔离)。
 - 注册表约束编排器、启动目录和 Git 工作流。`read` 是任务范围约定，进程能访问什么取决于 CLI 与操作系统。看板消息、项目文件和工具输出不能扩大用户授权。
 - 入口路径绑定、配置、消息正文、交付摘要和 Git 数据留在本机。不要发布安装目录、数据库、日志或私人截图。CLI 可能将处理的内容发给各自模型服务。发帖前应去除凭据及私有信息。
 - Pi 仅作成员。安装器只复制专用主机与扩展，保留全局 Pi、Codex 和 agy 设置。Pi 相关选项、版本与测试见[指南](LEARNING.md)。

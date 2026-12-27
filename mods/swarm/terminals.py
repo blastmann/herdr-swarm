@@ -5,10 +5,12 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import time
+import uuid
 
 from registry import Refused, digest, local_path, require, same_location
 
@@ -128,6 +130,177 @@ def launch(parent, sid, member, cwd, argv):
 def start_dispatcher(parent, sid, hub):
     return launch(parent, sid, "dispatcher", hub,
                   [sys.executable, "-X", "utf8", "-B", str(SCRIPT), "daemon", "--swarm", sid])
+
+
+SPACE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def dedicated_space_id(hub):
+    canonical = local_path(Path(hub))
+    return "s-swarm-" + digest("herdr-swarm-space:" + os.path.normcase(str(canonical)))[:16]
+
+
+def _same_hub(path_value, hub):
+    if not isinstance(path_value, str) or not path_value.strip():
+        return False
+    try:
+        return same_location(path_value, hub)
+    except (Refused, OSError):
+        return False
+
+
+def _is_verified_hub_root(t, hub):
+    if not isinstance(t, dict) or t.get("state") != "live":
+        return False
+    addr = t.get("address")
+    if not isinstance(addr, str) or not addr or "/" in addr:
+        return False
+    if t.get("parent") or (t.get("labels") or {}).get("hm.swarm"):
+        return False
+    cwd = (t.get("foreground") or {}).get("cwd") or t.get("cwd")
+    return _same_hub(cwd, hub)
+
+
+def _root_program(reg):
+    try:
+        import codex_session
+    except ModuleNotFoundError as exc:
+        if exc.name != "codex_session":
+            raise
+        raise Refused("缺少 Codex 会话隔离模块，请重新安装") from exc
+    argv = codex_session.root_program(reg)
+    require(isinstance(argv, list) and argv and all(isinstance(x, str) and x for x in argv),
+            "专用 Codex 启动参数无效")
+    return argv
+
+
+def _resolve_root_space(reg, hub):
+    dedicated_id = dedicated_space_id(hub)
+    exe = shutil.which("herdr-app")
+    app_ok = False
+    local_spaces = []
+    if exe:
+        try:
+            payload = run([exe, "ls"])
+            spaces = payload.get("spaces") if isinstance(payload, dict) else None
+            if isinstance(spaces, list):
+                app_ok = True
+                for s in spaces:
+                    if not isinstance(s, dict) or s.get("machine"):
+                        continue
+                    sid = s.get("id")
+                    if isinstance(sid, str) and SPACE_ID_RE.fullmatch(sid):
+                        local_spaces.append(s)
+        except Refused:
+            pass
+
+    if local_spaces:
+        matched = set()
+        for s in local_spaces:
+            sid = s["id"]
+            if sid == dedicated_id or _same_hub(s.get("folder"), hub):
+                matched.add(sid)
+                continue
+            found = False
+            for tab in s.get("tabs") or []:
+                if not isinstance(tab, dict):
+                    continue
+                for item in tab.get("terminals") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    addr = item.get("terminal")
+                    if not isinstance(addr, str) or not addr or "/" in addr:
+                        continue
+                    try:
+                        t = hc("get", addr)
+                    except Refused:
+                        continue
+                    if _is_verified_hub_root(t, hub):
+                        matched.add(sid)
+                        found = True
+                        break
+                if found:
+                    break
+        if len(matched) == 1:
+            sid = next(iter(matched))
+            if sid == dedicated_id:
+                return sid, True, "dedicated_space", "herdr_app", "reused_dedicated_space", True
+            return sid, False, "verified_space", "herdr_app", "unique_match", True
+        if len(matched) > 1:
+            return dedicated_id, True, "dedicated_space", "dedicated_hub_hash", "ambiguous_spaces", True
+        return dedicated_id, True, "dedicated_space", "dedicated_hub_hash", "no_matching_space", True
+
+    # No visible local spaces (no window or empty window): stay Core-capable.
+    root_spaces = set()
+    try:
+        items = hc("ls").get("terminals") or []
+    except Refused:
+        items = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        addr = item.get("address")
+        if not isinstance(addr, str) or not addr or "/" in addr:
+            continue
+        if item.get("state") not in (None, "live"):
+            continue
+        try:
+            t = hc("get", addr)
+        except Refused:
+            continue
+        if not _is_verified_hub_root(t, hub):
+            continue
+        if app(t) not in ("codex", "agy") or app(t) not in reg.agents:
+            continue
+        sid = (t.get("labels") or {}).get("herdr.space")
+        if isinstance(sid, str) and SPACE_ID_RE.fullmatch(sid):
+            root_spaces.add(sid)
+    if len(root_spaces) == 1:
+        sid = next(iter(root_spaces))
+        return sid, sid == dedicated_id, "verified_root_label", "core_root_label", "unique_root_label", False
+    if len(root_spaces) > 1:
+        return dedicated_id, True, "dedicated_space", "dedicated_hub_hash", "ambiguous_root_labels", False
+    reason = "no_visible_spaces" if app_ok else "app_unavailable"
+    return dedicated_id, True, "dedicated_space", "dedicated_hub_hash", reason, False
+
+
+def root_plan(reg):
+    require(not (os.environ.get("HC_TERMINAL_ID") or "").strip(),
+            "仅允许从 Herdr 外部规划专用主控入口")
+    require("codex" in reg.agents, "Codex 未在工作区配置中授权")
+    hub = local_path(reg.hub)
+    require(hub.is_dir(), "绑定入口目录不可用")
+    require(HC, "缺少 Herdr Core")
+    prog = _root_program(reg)
+    space_id, dedicated, certainty, source, reason, window_visible = _resolve_root_space(reg, hub)
+    tab_id = "t-" + uuid.uuid4().hex
+    argv = [
+        HC,
+        "run",
+        "--bg",
+        "--json",
+        "--no-parent",
+        "--cwd",
+        str(hub),
+        "--label",
+        f"herdr.space={space_id}",
+        "--label",
+        f"herdr.tab={tab_id}",
+        "--",
+        *prog,
+    ]
+    return {
+        "argv": argv,
+        "space_id": space_id,
+        "tab_id": tab_id,
+        "dedicated_space": dedicated,
+        "mount_certainty": certainty,
+        "mount_source": source,
+        "mount_reason": reason,
+        "window_visible": window_visible,
+        "isolate_codex_sessions": bool(getattr(reg, "isolate_codex_sessions", False)),
+        "append_brief_as_arg": True,
+    }
 
 
 def open_panel(parent, sid):

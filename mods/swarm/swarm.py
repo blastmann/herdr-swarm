@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
+import copy
 import json
 import os
 from pathlib import Path
@@ -43,6 +44,20 @@ def roster(db, sid):
 
 def project(reg, sw):
     return reg.resolve(sw["workspace_id"], sw["mode"], sw["fingerprint"])
+
+
+def snapshot_project(reg, sw):
+    try:
+        return project(reg, sw)
+    except Refused:
+        if sw["status"] != "completed" or sw["mode"] != "research":
+            raise
+        item = reg.projects.get(sw["workspace_id"])
+        if not isinstance(item, dict) or item.get("access") != "worktree":
+            raise
+        clone = copy.copy(reg)
+        clone.projects = {**reg.projects, sw["workspace_id"]: {**item, "access": "read"}}
+        return project(clone, sw)
 
 
 def controller(db, sid, reg, workspace, mode, goal, title, t, base, *, dispatch=None):
@@ -172,10 +187,10 @@ def snapshot(reg, sid=None):
         allowed = {}
         for sw in db.execute("SELECT * FROM swarms WHERE status!='archived' ORDER BY updated_at DESC"):
             try:
-                project(reg, sw)
+                ws = snapshot_project(reg, sw)
             except (Refused, OSError):
                 continue
-            allowed[sw["swarm_id"]] = sw
+            allowed[sw["swarm_id"]] = (sw, ws)
             summary = {k: sw[k] for k in ("swarm_id","workspace_id","title","status","updated_at")}
             summary["swarmId"] = sw["swarm_id"]
             summary.update(workflow=workflow(db,sw["swarm_id"]),review_status=sw["review_status"],
@@ -187,7 +202,7 @@ def snapshot(reg, sid=None):
             sid = next(iter(allowed), None)
         if sid:
             require(sid in allowed, "工作区不可用或授权已改变")
-            sw = allowed[sid]
+            sw, ws = allowed[sid]
             live = core.live(sw, roster(db, sid))
             detail = serialize_swarm_detail(db, sw, live)
             meta = detail["swarm"]
@@ -199,9 +214,9 @@ def snapshot(reg, sid=None):
                     "SELECT * FROM events WHERE sid=? ORDER BY id DESC LIMIT 500",(sid,))][::-1]
                 meta["checkpoints"] = [dict(r) for r in db.execute(
                     "SELECT id,attempt,event_id,summary,sha,created_at FROM checkpoints WHERE sid=?",(sid,))]
-                meta["memories"] = knowledge.records(db,project(reg,sw).identity,True,sid) if reg.memory else []
+                meta["memories"] = knowledge.records(db,ws.identity,True,sid) if reg.memory else []
                 meta["reflections"] = [dict(r) for r in db.execute("""SELECT * FROM reflections WHERE sid IN
-                    (SELECT sid FROM runs WHERE wid=?) ORDER BY id DESC LIMIT 100""",(project(reg,sw).identity,))]
+                    (SELECT sid FROM runs WHERE wid=?) ORDER BY id DESC LIMIT 100""",(ws.identity,))]
                 meta["pending"] = [dict(r) for r in db.execute(
                     "SELECT * FROM intents WHERE sid=? AND state='pending'",(sid,))]
             if sw["status"] == "active" and sw["dispatcher"] not in live:
@@ -577,7 +592,10 @@ def command(reg, args):
         if os.environ.get("HC_TERMINAL_ID"):
             require(not core.current().get("labels",{}).get("hm.swarm"),"成员不可枚举工作区")
         return {"workspaces": reg.list(), "limits": [reg.max_workers, reg.max_verifiers, reg.max_review_rounds],
-                "agents": reg.agents, "cli_permissions":reg.cli_permissions}
+                "agents": reg.agents, "cli_permissions":reg.cli_permissions,
+                "isolate_codex_sessions": bool(getattr(reg, "isolate_codex_sessions", False))}
+    if cmd == "root-plan":
+        return core.root_plan(reg)
     if cmd == "agents":
         return {"agents": reg.agents}
     if cmd == "init":
@@ -812,7 +830,7 @@ def parser():
             p.add_argument("--swarm",required=name != "snapshot")
         return p
 
-    for name in ("agents","workspaces","doctor","roles"):
+    for name in ("agents","workspaces","doctor","roles","root-plan"):
         sub(name,False)
     p = sub("review",False)
     p.add_argument("action",choices=("start","status","preview","run"))

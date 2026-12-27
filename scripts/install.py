@@ -18,7 +18,7 @@ from registry import Refused, Registry, local_path
 
 MOD_FILES = (
     "mod.json",
-    "board.py", "gitflow.py", "registry.py", "terminals.py", "dispatcher.py",
+    "board.py", "codex_session.py", "gitflow.py", "registry.py", "terminals.py", "dispatcher.py",
     "swarm.py", "roles.py", "journal.py", "knowledge.py", "members.py", "nightly.py", "recycle.py",
     "pi-host.mjs", "pi-adapter.mjs",
     "swarm.svg",

@@ -8,6 +8,7 @@ import sys
 import time
 
 from board import connect_db, data_home, note
+import codex_session
 import gitflow
 import journal
 import knowledge
@@ -31,7 +32,10 @@ def pi_program(sid,name):
 
 def program(reg,sid,name,agent):
     require(agent in reg.agents,"引擎未获授权")
-    return pi_program(sid,name) if agent=="pi" else core.program(agent,reg.cli_permissions)
+    if agent=="pi":
+        return pi_program(sid,name)
+    argv = core.program(agent,reg.cli_permissions)
+    return codex_session.member_program(reg,argv) if agent=="codex" else argv
 
 
 def valid(reg,m,a):

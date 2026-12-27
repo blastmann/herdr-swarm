@@ -14,6 +14,10 @@ native_hooks = false
 # Full access disables the CLI sandbox and routine approvals for new and revived members.
 cli_permissions = "inherit"
 
+# Keep newly launched Swarm Codex sessions separate from your default ~/.codex history and auth.
+# When enabled, run the standalone codex_session.py login command to sign in to the isolated home.
+isolate_codex_sessions = true
+
 # Applies only to Swarm member terminals. Archived groups and handoffs have no grace period.
 [swarm.recycle]
 enabled = true
