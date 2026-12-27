@@ -56,9 +56,56 @@ py="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="ut
 
 ## 启动和运行中的授权
 
-在 `workspaces` 中检查 `cli_permissions`。值为 `full` 时，后端按用户设置对新建和恢复的 Codex 与 agy 使用完全访问和免工具审批参数，不需为范围内的命令反复请示。值为 `inherit` 则继承 CLI 默认设置。已有进程保留原权限。两种模式均不得擅自在已批准范围外执行操作。
+在 `workspaces` 中检查 `cli_permissions` 和 `isolate_codex_sessions`。`cli_permissions` 为 `full` 时，后端按用户设置对新建和恢复的 Codex 与 agy 使用完全访问和免工具审批参数，不需为范围内的命令反复请示；为 `inherit` 则继承 CLI 默认设置。已有进程保留原权限。两种模式均不得擅自在已批准范围外执行操作。
+
+`isolate_codex_sessions` 为 `true` 时，新建的 Swarm 专用 Codex 主控与成员只在子进程环境设置私有 `CODEX_HOME` 与 `CODEX_SQLITE_HOME`，与用户默认 Codex 会话隔离，不复制主账号凭据，也不因未登录自动回退到普通会话。
 
 看板显示「启动待授权」或「运行中待确认」时核对具体原因，保留用户处理登录、信任或强制策略的入口。不要盲按回车，不要改动全局权限。若显示「投递待核实」，先核对原始终端及 inbox，确认是否已有草稿，严禁盲目重试。
+
+## 外部专用 Codex 主控入口与 Herdr 树可见性
+
+已有成员继续通过 `--parent` 和 Swarm 标签挂在主控下，无需逐人开标签页。需要从 Herdr 外部（无 `HC_TERMINAL_ID`）启动新的专用 Codex 主控时，必须先通过只读命令 `root-plan` 规划参数，禁止在成员或活跃根终端内绕行，禁止按窗口显示名或焦点猜空间，禁止复用用户标签页。
+
+1. **派工前核查**：先执行 `workspaces` 确认目标别名、`codex` 已授权与 `isolate_codex_sessions` 状态。若开启隔离，先用 `codex_session.py status --json` 核查隔离登录状态；未登录时按提示在隔离环境中交互执行 `codex_session.py login`（支持透传 `--device-auth` 等参数），不要回退普通会话。
+2. **生成挂载计划**：执行 `swarm.py root-plan`，读取返回的 `data.argv`、`data.mount_certainty`、`data.mount_reason`、`data.window_visible` 和 `data.dedicated_space`。`root-plan` 仅依据 `herdr-app ls` 本机空间及 `hc get` 可验证入口根目录的唯一匹配选择空间；存在歧义、无匹配或无窗口时，回退到唯一已核实本地根标签或由 `hub` 脱敏计算的稳定专用 Swarm 空间，并始终生成新的 `herdr.tab=t-<32位hex>`。
+3. **独立参数启动**：直接以参数数组执行 `data.argv`，把外部派工简报作为最后一个独立参数追加，禁止拼成 shell 字符串。
+4. **派工后核查**：用 `hc get <返回地址> --json` 核对 `state == "live"`、无父级、`herdr.space` / `herdr.tab` 标签和入口目录，再通过 `snapshot` 或 `board` 跟踪成员父子关系与交付状态。报告中不得带入机器清单或本机路径。
+
+Windows PowerShell 7（外部终端）：
+
+```powershell
+$ha = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME '.config/herdr-app' }
+$sw = Join-Path $ha 'mods/swarm/swarm.py'
+$cs = Join-Path $ha 'mods/swarm/codex_session.py'
+$py = (Get-Content -LiteralPath (Join-Path $ha 'mods/swarm/hub.json') -Raw | ConvertFrom-Json).python
+$ws = & $py -X utf8 -B $sw workspaces | ConvertFrom-Json
+if (!$ws.ok) { throw $ws.error.message }
+if ($ws.data.isolate_codex_sessions) {
+    $st = & $py -X utf8 -B $cs status --json | ConvertFrom-Json
+    if (!$st.ok -or !$st.data.logged_in) {
+        throw 'Swarm 专用 Codex 尚未登录，请先运行 codex_session.py login 完成独立交互登录'
+    }
+}
+$plan = & $py -X utf8 -B $sw root-plan | ConvertFrom-Json
+if (!$plan.ok) { throw $plan.error.message }
+$argv = @($plan.data.argv) + @('请按 herdr-swarm 技能在 swarm 执行只读核查')
+$launched = & $argv[0] $argv[1..($argv.Length - 1)] | ConvertFrom-Json
+hc get $launched.address --json
+```
+
+macOS / Linux（外部终端）：
+
+```sh
+ha="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+sw="$ha/mods/swarm/swarm.py"
+cs="$ha/mods/swarm/codex_session.py"
+py="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["python"])' "$ha/mods/swarm/hub.json")"
+"$py" -X utf8 -B "$sw" workspaces | "$py" -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") else 1)' || exit 1
+if "$py" -X utf8 -B "$sw" workspaces | "$py" -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["data"].get("isolate_codex_sessions") else 1)'; then
+    "$py" -X utf8 -B "$cs" status --json | "$py" -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") and d.get("data",{}).get("logged_in") else 1)' || { echo "Swarm 专用 Codex 尚未登录，请先运行 codex_session.py login 完成独立交互登录" >&2; exit 1; }
+fi
+"$py" -X utf8 -B "$sw" root-plan
+```
 ## 0.4 角色与交接
 
 1. `doctor` 和 `roles` 检查可用能力。按目标选择执行者，主控自行承担不需派发的阶段。规划用 planner 或 architect，调查用 researcher，实现用 developer，测试和审阅用 tester、reviewer，复盘和整理用 reflector、curator。只在需要时换人。使用 `assign --swarm ID --agent pi --name api --task backend --specialty developer --stage implementation --brief 范围`。验收单独使用 `--role verifier --name verifier`，不得复用执行者身份。前台 Pi 默认只计数，不设请求次数上限。若显式配置了数字上限且已耗尽，仅暂停该成员，人工调整额度后 `unblock --swarm ID --name api`。禁止绕过、自动切换或代用户作决定。

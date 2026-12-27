@@ -104,6 +104,7 @@ class InstallerTests(unittest.TestCase):
         applied = self.run_installer("--apply")
         self.assertEqual(applied.returncode, 0, msg=applied.stderr)
         self.assertTrue((self.app_home / "mods/swarm/main.js").is_file())
+        self.assertTrue((self.app_home / "mods/swarm/codex_session.py").is_file())
         for icon in ("bee-queen.svg", "avatar-queen.svg", "avatar-worker-blue.svg", "play.svg", "search.svg", "check.svg"):
             self.assertTrue((self.app_home / "mods/swarm" / icon).is_file(), f"missing installed asset {icon}")
         self.assertTrue((self.home / ".agents/skills/herdr-swarm/SKILL.md").is_file())
