@@ -119,13 +119,15 @@ class Registry:
         require(self.cli_permissions in ("inherit", "full"), "CLI 权限仅支持 inherit 或 full")
         self.isolate_codex_sessions = opts.get("isolate_codex_sessions", False)
         require(type(self.isolate_codex_sessions) is bool, "Codex 会话隔离开关必须为布尔值")
+        self.auto_trust_worktrees = opts.get("auto_trust_worktrees", False)
+        require(type(self.auto_trust_worktrees) is bool, "工作树自动信任开关必须为布尔值")
         for key, bound in [("max_workers", 2), ("max_verifiers", 1), ("max_review_rounds", 2)]:
             value = opts.get(key, bound)
             require(type(value) is int and 1 <= value <= bound, "并发或返工轮数超出范围")
             setattr(self, key, value)
         # This launch preference is read for each new process. It must not
         # invalidate existing groups or silently change a running CLI.
-        policy = {k:v for k,v in opts.items() if k not in {"cli_permissions","isolate_codex_sessions","pi","review","memory_enabled","native_hooks","recycle"}}
+        policy = {k:v for k,v in opts.items() if k not in {"cli_permissions","isolate_codex_sessions","auto_trust_worktrees","pi","review","memory_enabled","native_hooks","recycle"}}
         if "allowed_agents" in policy:
             policy["allowed_agents"] = [a for a in policy["allowed_agents"] if a != "pi"]
         self.policy = json.dumps(policy, sort_keys=True)

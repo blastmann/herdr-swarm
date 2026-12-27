@@ -17,6 +17,7 @@ import gitflow
 import journal
 import members
 import recycle
+import startup_trust
 
 
 def launcher_command(python, script, windows):
@@ -85,7 +86,7 @@ def deliver(db, sw, member, term, reg):
     uncertain = [d for d in pending if d["state"] in ("unconfirmed", "sending", "sent")]
     if status not in ("working", "idle", "done") or core.app(term) != member["agent_key"]:
         if status == "blocked":
-            reason = approval_reason(db, member)
+            reason = startup_trust.handle_blocked(db, sw, member, term, reg)
         elif status == "error":
             reason = "终端异常，请检查额度或错误"
         else:

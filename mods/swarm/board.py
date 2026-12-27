@@ -165,6 +165,19 @@ CREATE TABLE IF NOT EXISTS review_steps (
     sid TEXT NOT NULL REFERENCES dispatches(sid), attempt INTEGER NOT NULL,
     seq INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY(sid, seq)
 );
+CREATE TABLE IF NOT EXISTS startup_trust (
+    binding TEXT PRIMARY KEY,
+    swarm_id TEXT NOT NULL,
+    member_name TEXT NOT NULL,
+    init_read_seq INTEGER NOT NULL DEFAULT 0,
+    init_post_seq INTEGER NOT NULL DEFAULT 0,
+    attempted INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    checks INTEGER NOT NULL DEFAULT 0,
+    last_checked_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0
+);
 """
 
 def workflow(conn, sid):
@@ -249,12 +262,39 @@ def compute_member_display_state(row: sqlite3.Row | dict[str, Any], live_item: d
 
 def approval_reason(conn, member):
     # A CLI may already be waiting on its first board write before the ACK is visible.
+    existing = member["delivery_error"] or ""
     started = member["role"] == "coordinator" or member["last_read_seq"] or member["last_post_seq"]
     if not started:
         started = conn.execute("""SELECT 1 FROM deliveries WHERE swarm_id=? AND recipient=?
                                   AND state!='queued' LIMIT 1""",
                                (member["swarm_id"],member["name"])).fetchone()
-    return "运行中待确认，请人工核对命令与范围" if started else "启动待授权，请人工核对工作区或登录"
+    if started:
+        if member["role"] != "coordinator" and member["terminal_address"] and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='startup_trust'"
+        ).fetchone():
+            row = conn.execute(
+                "SELECT init_read_seq, init_post_seq, reason FROM startup_trust WHERE binding=?",
+                (member["terminal_address"],),
+            ).fetchone()
+            if (
+                row
+                and member["last_read_seq"] <= row["init_read_seq"]
+                and member["last_post_seq"] <= row["init_post_seq"]
+            ):
+                in_flight = conn.execute(
+                    """SELECT 1 FROM deliveries WHERE swarm_id=? AND recipient=?
+                       AND state IN ('sending','sent','unconfirmed') LIMIT 1""",
+                    (member["swarm_id"], member["name"]),
+                ).fetchone()
+                if not in_flight:
+                    reason = existing if existing.startswith("启动待授权 · ") else (row["reason"] or "")
+                    if reason.startswith("启动待授权 · "):
+                        return reason
+                    return "启动待授权，请人工核对工作区或登录"
+        return "运行中待确认，请人工核对命令与范围"
+    if existing.startswith("启动待授权 · "):
+        return existing
+    return "启动待授权，请人工核对工作区或登录"
 
 
 def validate_member_name(name: str, allow_coordinator: bool = False) -> str:

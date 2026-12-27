@@ -18,6 +18,12 @@ cli_permissions = "inherit"
 # When enabled, run the standalone codex_session.py login command to sign in to the isolated home.
 isolate_codex_sessions = true
 
+# Opt-in one-time startup folder-trust confirmation for newly spawned code-mode managed worktrees.
+# Strict boolean; default false. Requires cli_permissions = "full" (and isolate_codex_sessions = true
+# for Codex). Never trusts parent/global directories, research/plain dirs, Pi, controllers, login
+# prompts, dangerous project configs, or runtime tool approvals.
+auto_trust_worktrees = false
+
 # Applies only to Swarm member terminals. Archived groups and handoffs have no grace period.
 [swarm.recycle]
 enabled = true

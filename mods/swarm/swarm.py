@@ -23,6 +23,7 @@ import members
 import nightly
 import recycle
 import roles
+import startup_trust
 from registry import Registry, Refused, digest, require, local_path
 import terminals as core
 from terminals import exclusive
@@ -331,10 +332,22 @@ def start_member(db, reg, sw, ws, parent, name, role, agent, argv, resume=False)
             require(not db.execute("SELECT 1 FROM assignments WHERE sid=? AND binding=? AND writes=1",
                                    (sid,binding)).fetchone(),"不得自行验收")
         flags = [] if agent=="pi" else core.permission_flags(agent, reg.cli_permissions)
+        current_member = db.execute(
+            "SELECT last_read_seq,last_post_seq FROM members WHERE swarm_id=? AND name=?",
+            (sid, name),
+        ).fetchone()
         db.execute("""UPDATE members SET terminal_address=?,branch=?,argv_json=?,lifecycle='active',
                     parked_turn=NULL,killed_at=NULL,delivery_error='' WHERE swarm_id=? AND name=?""",
                    (binding,branch,json.dumps(flags),sid,name))
         db.execute("UPDATE assignments SET binding=? WHERE id=?",(binding,a["id"]))
+        startup_trust.register_launch(
+            db,
+            sid,
+            name,
+            binding,
+            current_member["last_read_seq"] if current_member else 0,
+            current_member["last_post_seq"] if current_member else 0,
+        )
         if resume:
             db.execute("""UPDATE deliveries SET state='queued',changed=?
                         WHERE swarm_id=? AND recipient=? AND state!='acked'""", (time.time(),sid,name))
@@ -593,7 +606,8 @@ def command(reg, args):
             require(not core.current().get("labels",{}).get("hm.swarm"),"成员不可枚举工作区")
         return {"workspaces": reg.list(), "limits": [reg.max_workers, reg.max_verifiers, reg.max_review_rounds],
                 "agents": reg.agents, "cli_permissions":reg.cli_permissions,
-                "isolate_codex_sessions": bool(getattr(reg, "isolate_codex_sessions", False))}
+                "isolate_codex_sessions": bool(getattr(reg, "isolate_codex_sessions", False)),
+                "auto_trust_worktrees": bool(getattr(reg, "auto_trust_worktrees", False))}
     if cmd == "root-plan":
         return core.root_plan(reg)
     if cmd == "agents":
