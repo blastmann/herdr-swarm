@@ -79,9 +79,7 @@ def controller_root() -> Path:
     pin = installation()
     if pin:
         return local_path(Path(pin["hub"]))
-    location = Path(__file__).absolute()
-    require((location.parents[2] / "scripts/install.py").is_file(), "未绑定 homeManager")
-    return local_path(location.parents[3] / "homeManager")
+    raise Refused("尚未绑定主控入口，请使用安装器的 --hub 指定配置目录", "unbound_controller")
 
 
 @dataclass(frozen=True)
@@ -97,7 +95,7 @@ class Registry:
     def __init__(self, hub=None):
         self.hub = controller_root() if hub is None else local_path(hub)
         path = local_path(self.hub / "config.toml")
-        require(path.is_file(), "缺少 homeManager 根目录 config.toml", "missing_registry")
+        require(path.is_file(), "主控入口缺少 config.toml", "missing_registry")
         try:
             cfg = tomllib.loads(path.read_text(encoding="utf-8-sig"))
         except (ValueError, OSError) as exc:

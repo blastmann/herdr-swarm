@@ -202,7 +202,7 @@ assert.equal(executions.length, 0, "herdr-app check must have zero side effects"
 elements = [];
 assert.doesNotThrow(() => view.render());
 assert(find("empty-swarm") && !find("empty-create-swarm"));
-assert.match(labels(), /homeManager 主控 Skill/);
+assert.match(labels(), /主控使用 herdr-swarm 技能/);
 
 // 2. Render active heterogeneous swarm across Overview, Board, Members, Graph (Hive + Mentions + Replay) & Drawers
 mockTerminals = [

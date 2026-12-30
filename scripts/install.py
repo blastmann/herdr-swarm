@@ -126,7 +126,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--apply", action="store_true", help="Write validated files")
     mode.add_argument("--dry-run", action="store_true", help="Preview changes without writing (default)")
     parser.add_argument("--replace", action="store_true", help="Allow overwriting modified target files (backs up first)")
-    parser.add_argument("--hub", type=Path, default=PROJECT.parent / "homeManager")
+    parser.add_argument("--hub", type=Path, required=True,
+                        help="Local controller directory containing config.toml")
     parser.add_argument("--home", type=Path)
     parser.add_argument("--app-home", type=Path)
     args = parser.parse_args(argv)

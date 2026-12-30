@@ -1,4 +1,4 @@
-// homeManager Swarm · 原生协作看板
+// Herdr Swarm · 原生协作看板
 import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import {
   h_flex,
@@ -59,8 +59,8 @@ const DISPATCH_REVIEW = {
   accepted: "已复核",
 };
 const STATUS = { active: "进行中", paused: "已暂停", completed: "已完成", archived: "已归档" };
-const CONTROL_HINT = "请通过当前 homeManager 主控 Skill 建群、启动或管理成员、写入文档及集成提交。干预请在看板公开发帖。";
-const DISPATCH_CONTROL_HINT = "请通过当前 homeManager 主控 Skill 发起派发、复核结果或退回重做。干预请在看板公开发帖。";
+const CONTROL_HINT = "请让主控使用 herdr-swarm 技能建群、管理成员、更新文档或集成提交。可在看板公开发帖。";
+const DISPATCH_CONTROL_HINT = "请让主控使用 herdr-swarm 技能发起派发、复核结果或退回重做。可在看板公开发帖。";
 
 function workflowKind(swarm) {
   return swarm?.workflow === "dispatch" ? "dispatch" : "team";
@@ -1275,7 +1275,7 @@ export default class SwarmPanel extends View {
         if (generation !== this.generation) return;
         this.detail = this.drawer = this.diffSnapshot = null;
         this.reap = null;
-        this.error = "无法读取当前群，请刷新或联系 homeManager 主控检查授权。";
+        this.error = "无法读取当前群，请刷新或联系 主控检查授权。";
       } finally {
         if (generation === this.generation) {
           this.busy = false;
@@ -1658,7 +1658,7 @@ export default class SwarmPanel extends View {
       } catch {
         if (generation !== this.generation) return;
         this.busy = false;
-        this.error = "操作失败，请检查群状态或联系 homeManager 主控。";
+        this.error = "操作失败，请检查群状态或联系 主控。";
       }
       cx.notify();
     });
@@ -5976,7 +5976,7 @@ export default class SwarmPanel extends View {
               .min_w(160)
               .gap(3)
               .child(div().font_semibold().text_size(ty.heading).line_height(ty.lhTight).text_color(c.fg).child("工作区文档与交接"))
-              .child(div().whitespace_normal().text_size(ty.meta).text_color(c.muted).child("只读 · 更新请使用当前 homeManager 主控 Skill"))
+              .child(div().whitespace_normal().text_size(ty.meta).text_color(c.muted).child("只读 · 更新请使用当前主控的 herdr-swarm 技能"))
           )
           .child(
             div()

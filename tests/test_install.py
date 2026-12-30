@@ -96,6 +96,22 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("不支持的工作区配置版本",bad.stderr)
         self.assertFalse((self.app_home / "mods/swarm").exists())
 
+    def test_requires_explicit_controller_directory(self):
+        result = subprocess.run(
+            [sys.executable, str(INSTALLER), "--home", str(self.home), "--dry-run"],
+            cwd=self.home, capture_output=True, encoding="utf-8",
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--hub", result.stderr)
+        self.assertFalse((self.app_home / "mods/swarm").exists())
+
+    def test_uninstalled_cli_does_not_infer_controller_directory(self):
+        result = subprocess.run(
+            [sys.executable, str(PROJECT / "mods/swarm/swarm.py"), "workspaces"],
+            cwd=self.home, capture_output=True, encoding="utf-8",
+        )
+        self.assertEqual(json.loads(result.stdout)["error"]["code"], "unbound_controller")
+
     def test_dry_run_apply_idempotence_replace_backup_and_symlink_refusal(self) -> None:
         dry = self.run_installer("--dry-run")
         self.assertEqual(dry.returncode, 0, msg=dry.stderr)

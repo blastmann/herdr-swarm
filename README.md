@@ -22,7 +22,7 @@
 
 需要 [Herdr App 与 Core](https://herdr.dev/download/)、Python 3.11+、Git 2.31+，以及至少一个已登录且可从 Herdr 终端启动的交互式 CLI。Codex 需支持 `--no-daemon`。Python 后端只用标准库。Node.js 20+ 用于看板测试，使用 npm 安装的 Codex 还需要相应的 Node 运行环境。
 
-选一个本地目录作为主控入口。下文称它为 `homeManager`，也可以用其他名字。示例假定当前目录包含项目，入口和本仓库位于同一层。安装不会修改原布局、快捷键、现有 CLI 权限或计划任务。
+创建一个本地目录，用来保存 Swarm 的 `config.toml` 并启动主控。示例使用与源码仓库同级的 `swarm-controller`，可换成任意本地目录。安装时用 `--hub` 指定它。
 
 ### Windows · PowerShell 7
 
@@ -32,23 +32,23 @@
 python --version
 git --version
 hc --version
-Test-Path -LiteralPath ./homeManager/config.toml
+Test-Path -LiteralPath ./swarm-controller/config.toml
 ```
 
 ```powershell
 git clone https://github.com/blastmann/herdr-swarm.git
 Set-Location -LiteralPath ./herdr-swarm
-if (!(Test-Path -LiteralPath ../homeManager)) { New-Item -ItemType Directory -Path ../homeManager }
-if (!(Test-Path -LiteralPath ../homeManager/config.toml)) {
-    Copy-Item -LiteralPath config.example.toml -Destination ../homeManager/config.toml
+if (!(Test-Path -LiteralPath ../swarm-controller)) { New-Item -ItemType Directory -Path ../swarm-controller }
+if (!(Test-Path -LiteralPath ../swarm-controller/config.toml)) {
+    Copy-Item -LiteralPath config.example.toml -Destination ../swarm-controller/config.toml
 }
-python -X utf8 -B scripts/install.py --hub ../homeManager --dry-run
+python -X utf8 -B scripts/install.py --hub ../swarm-controller --dry-run
 ```
 
 核对预览后安装并验证。
 
 ```powershell
-python -X utf8 -B scripts/install.py --hub ../homeManager --apply
+python -X utf8 -B scripts/install.py --hub ../swarm-controller --apply
 $ha = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME '.config/herdr-app' }
 herdr-app check (Join-Path $ha 'mods/swarm')
 python -X utf8 -B (Join-Path $ha 'mods/swarm/swarm.py') workspaces
@@ -60,27 +60,27 @@ python -X utf8 -B (Join-Path $ha 'mods/swarm/swarm.py') workspaces
 python3 --version
 git --version
 hc --version
-test ! -f ./homeManager/config.toml || echo 'Existing registry will be kept'
+test ! -f ./swarm-controller/config.toml || echo 'Existing registry will be kept'
 ```
 
 ```sh
 git clone https://github.com/blastmann/herdr-swarm.git
 cd herdr-swarm
-mkdir -p ../homeManager
-test -e ../homeManager/config.toml || cp config.example.toml ../homeManager/config.toml
-python3 -X utf8 -B scripts/install.py --hub ../homeManager --dry-run
+mkdir -p ../swarm-controller
+test -e ../swarm-controller/config.toml || cp config.example.toml ../swarm-controller/config.toml
+python3 -X utf8 -B scripts/install.py --hub ../swarm-controller --dry-run
 ```
 
 核对预览后安装并验证。如果系统内置 Python 较旧，将所有 `python3` 替换为已安装的 Python 3.11+ 命令。
 
 ```sh
-python3 -X utf8 -B scripts/install.py --hub ../homeManager --apply
+python3 -X utf8 -B scripts/install.py --hub ../swarm-controller --apply
 ha="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 herdr-app check "$ha/mods/swarm"
 python3 -X utf8 -B "$ha/mods/swarm/swarm.py" workspaces
 ```
 
-如果 Core 的命令名是 `herdr-core`，用它替代上面的 `hc`。安装器会在本地绑定入口、解释器和数据目录。移动虚拟环境或更换 Python 后请重新预览和安装。
+如果 Core 的命令名是 `herdr-core`，用它替代上面的 `hc`。安装器会在本地绑定入口、解释器和数据目录。升级现有安装时，继续将 `--hub` 指向原入口目录，以便沿用已有配置和看板记录。移动虚拟环境或更换 Python 后请重新预览和安装。
 
 ## 注册第一个项目
 
@@ -92,7 +92,7 @@ path = '../herdr-swarm'
 access = "read"
 ```
 
-相对路径以入口目录为基准。三种系统都可以使用正斜杠。`read` 只允许调研，`worktree` 还允许在干净的 Git 主仓库上启动代码任务。每群绑定一个别名。多个项目并行时分别打开主控终端。入口若在 Git 仓库内，请将 `/config.toml` 与 `/.homeManager/` 加入该仓库的忽略规则。
+相对路径以入口目录为基准。三种系统都可以使用正斜杠。`read` 只允许调研，`worktree` 还允许在干净的 Git 主仓库上启动代码任务。每群绑定一个别名。多个项目并行时分别打开主控终端。入口若在 Git 仓库内，请忽略入口中的 `config.toml` 和派发过程中生成的本地文件，避免把私有配置与任务数据提交到 Git。
 
 在 Herdr 里进入入口目录，启动 `codex --no-daemon` 或 `agy`，向当前对话发出明确指令。
 
