@@ -118,7 +118,7 @@ def deliver(db, sw, member, term, reg):
                     Path(gitflow.validate(str(ws.root),storage(),members.namespace(db,sid),target)))
         require(same_location(term["cwd"], expected), "成员目录变化")
     else:
-        core.check_controller(reg, term)
+        core.check_controller(reg, term, sw)
     through = pending[-1]["seq"]
     claimed = db.execute("""UPDATE deliveries SET state='sending',changed=?
         WHERE swarm_id=? AND recipient=? AND state='queued' AND seq<=?

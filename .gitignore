@@ -8,7 +8,7 @@ mods/swarm/hub.json
 *.sqlite3
 *.sqlite3-*
 /config.toml
-/.homeManager/
+/dist/
 .env
 .env.*
 .venv/

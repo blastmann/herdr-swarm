@@ -1,108 +1,54 @@
 # Herdr Swarm
 
-[![Cross-platform tests](https://github.com/blastmann/herdr-swarm/actions/workflows/compatibility.yml/badge.svg)](https://github.com/blastmann/herdr-swarm/actions/workflows/compatibility.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+在 Herdr 项目终端里，让当前 Codex 或 Antigravity CLI（agy）会话分配任务、接收交付和组织独立验收。看板可以阅读消息、跟踪进度、介入讨论和回放轨迹。
 
-在 Windows、macOS 和 Linux 上，用当前 Herdr 终端中的 Codex 或 Antigravity CLI（agy）组队。主控把任务交给最多两名执行者和一名独立验证者。Pi 可在任何成员席位执行、复盘或验收。大家共用一个消息板，在自己的 Herdr 终端里工作。
+## 安装插件
 
-本项目是 [shentry/herdr-swarm](https://github.com/shentry/herdr-swarm/tree/743b4d004275737c536389d9c80d315cb6d23206) 的独立 fork。保留原生 GPUI 看板、图标、Python 与 SQLite，增加本地工作区注册、会话绑定、独立工作树、候选集成和按版本验收。保留上游 MIT 许可证。
+1. 从本仓库的 **Releases** 下载 `herdr-swarm-plugin.zip`，解压到 Herdr App 配置目录下的 `mods`。默认安装后应有 `~/.config/herdr-app/mods/swarm/mod.json`。设置过 `HERDR_APP_HOME` 时使用该目录下的 `mods`。
+2. 确认 Herdr 能找到 Python 3.11+、Herdr Core 和已登录的 Codex 或 agy。打开 Herdr 命令面板，搜索 `Swarm`，选择「打开协作看板」。
+3. 在任意本地项目目录启动 `codex --no-daemon` 或 `agy`，向当前会话发出下面的请求。技能文件已包含在插件里。自定义安装目录时，把提示中的路径换成实际的插件位置。
 
-## 0.5.0
+> 请读取 ~/.config/herdr-app/mods/swarm/SKILL.md，找个人只读检查当前项目的测试覆盖情况，在 Swarm 看板上汇报。
 
-- “找个人查一下”和“发起团队协作”共用看板、投递、轨迹、反思和终端回收。单人只读任务交付后等待主控复核，团队和代码任务继续独立验收。[派发与验收](RECIPE.md#单人只读派发)
+只读任务使用主控终端的实际工作目录。代码任务需要 Git 2.31+，可从主仓库的子目录启动。主控会找到仓库根目录，核实干净基线，再为执行者创建独立工作树。多人开发最多同时安排两名执行者和一名独立验证者。
 
-- 自动回收空闲成员，支持在成员页预览并确认单人或整群清理。[策略与恢复](LEARNING.md#终端回收)
+### 验证安装
 
-- 七页原生看板提供事件回放、检查点、记忆纠错和反思。动态专业角色按阶段轮换，仍由当前 Codex 或 agy 会话主控。
-- 交互式 Pi 使用本机 Pi SDK。前台默认只统计请求次数，不设上限。升级时保留显式设置的数字上限，删除 `swarm.pi.max_requests_per_swarm` 即可取消。独立夜间复盘由 Core 托管。公开示例默认关闭 Pi 和夜间服务。
-- 每个项目有独立证据和知识索引。验收前写入代码候选，验收后才能检索。调研任务只写本机。
-- [角色、模型额度、命令、数据流与回退指南](LEARNING.md) · [配置示例](config.example.toml)
+以下检查可以在任意目录执行。`workspaces` 应显示 `current`，`snapshot` 可以返回空看板。
 
-## 在三种系统上安装
-
-需要 [Herdr App 与 Core](https://herdr.dev/download/)、Python 3.11+、Git 2.31+，以及至少一个已登录且可从 Herdr 终端启动的交互式 CLI。Codex 需支持 `--no-daemon`。Python 后端只用标准库。Node.js 20+ 用于看板测试，使用 npm 安装的 Codex 还需要相应的 Node 运行环境。
-
-选一个本地目录作为主控入口。下文称它为 `homeManager`，也可以用其他名字。示例假定当前目录包含项目，入口和本仓库位于同一层。安装不会修改原布局、快捷键、现有 CLI 权限或计划任务。
-
-### Windows · PowerShell 7
-
-先检查环境和目录，再创建本地配置。已有的配置会保留。系统只有 `py` 时，以下 `python` 可换成 `py -3`。
+Windows PowerShell 7
 
 ```powershell
-python --version
-git --version
-hc --version
-Test-Path -LiteralPath ./homeManager/config.toml
-```
-
-```powershell
-git clone https://github.com/blastmann/herdr-swarm.git
-Set-Location -LiteralPath ./herdr-swarm
-if (!(Test-Path -LiteralPath ../homeManager)) { New-Item -ItemType Directory -Path ../homeManager }
-if (!(Test-Path -LiteralPath ../homeManager/config.toml)) {
-    Copy-Item -LiteralPath config.example.toml -Destination ../homeManager/config.toml
-}
-python -X utf8 -B scripts/install.py --hub ../homeManager --dry-run
-```
-
-核对预览后安装并验证。
-
-```powershell
-python -X utf8 -B scripts/install.py --hub ../homeManager --apply
 $ha = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME '.config/herdr-app' }
-herdr-app check (Join-Path $ha 'mods/swarm')
-python -X utf8 -B (Join-Path $ha 'mods/swarm/swarm.py') workspaces
+$mod = Join-Path $ha 'mods/swarm'
+herdr-app check $mod
+python -X utf8 -B (Join-Path $mod 'swarm.py') workspaces
+python -X utf8 -B (Join-Path $mod 'swarm.py') snapshot
 ```
 
-### macOS / Linux · zsh 或 bash
+macOS 或 Linux，bash 或 zsh
 
 ```sh
-python3 --version
-git --version
-hc --version
-test ! -f ./homeManager/config.toml || echo 'Existing registry will be kept'
+mod="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods/swarm"
+herdr-app check "$mod"
+python3 -X utf8 -B "$mod/swarm.py" workspaces
+python3 -X utf8 -B "$mod/swarm.py" snapshot
 ```
+
+## 可选的集中管理
+
+需要项目白名单、只读运维角色、自定义权限、Pi 或夜间复盘时，可以在受信任的本地目录准备 [config.toml 示例](config.example.toml)，按需登记项目。源码安装器使用 `--hub` 指向这个目录。只有这种安装要求在指定入口启动主控并显式选择项目别名。
+
+在源码根目录运行以下命令。Windows 用 `python`，macOS 和 Linux 用 `python3`。例中的 `--hub` 可省略，省略时新安装采用当前项目模式，升级沿用已有绑定。
 
 ```sh
-git clone https://github.com/blastmann/herdr-swarm.git
-cd herdr-swarm
-mkdir -p ../homeManager
-test -e ../homeManager/config.toml || cp config.example.toml ../homeManager/config.toml
-python3 -X utf8 -B scripts/install.py --hub ../homeManager --dry-run
+python3 -X utf8 -B scripts/install.py --hub ~/.config/swarm-policy --dry-run
+python3 -X utf8 -B scripts/install.py --hub ~/.config/swarm-policy --apply
 ```
 
-核对预览后安装并验证。如果系统内置 Python 较旧，将所有 `python3` 替换为已安装的 Python 3.11+ 命令。
+集中管理模式使用入口内的 `config.toml`，相对路径以入口目录为基准。每个群只使用一个已登记的别名。`read` 允许只读调研，`worktree` 允许对干净的 Git 主仓库发起代码任务。授权项目丢失或配置无效时会停止派发。详细配置见[使用指南](LEARNING.md)。
 
-```sh
-python3 -X utf8 -B scripts/install.py --hub ../homeManager --apply
-ha="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
-herdr-app check "$ha/mods/swarm"
-python3 -X utf8 -B "$ha/mods/swarm/swarm.py" workspaces
-```
-
-如果 Core 的命令名是 `herdr-core`，用它替代上面的 `hc`。安装器会在本地绑定入口、解释器和数据目录。移动虚拟环境或更换 Python 后请重新预览和安装。
-
-## 注册第一个项目
-
-在入口目录 `config.toml` 末尾加入实际存在的本地项目。初次体验可以选择刚克隆的源码。
-
-```toml
-[workspaces.swarm]
-path = '../herdr-swarm'
-access = "read"
-```
-
-相对路径以入口目录为基准。三种系统都可以使用正斜杠。`read` 只允许调研，`worktree` 还允许在干净的 Git 主仓库上启动代码任务。每群绑定一个别名。多个项目并行时分别打开主控终端。入口若在 Git 仓库内，请将 `/config.toml` 与 `/.homeManager/` 加入该仓库的忽略规则。
-
-在 Herdr 里进入入口目录，启动 `codex --no-daemon` 或 `agy`，向当前对话发出明确指令。
-
-> 找个人在 swarm 里只读检查派发和回收机制，给出证据，我想在看板上跟踪进度。
-
-如需独立验证，直接说明组队和验收要求。
-
-> 使用 herdr-swarm，在 swarm 发起只读调研。检查消息重复投递的处理，交给另一名成员独立验证，最后汇报依据。
-
-主控按[共享技能](skills/herdr-swarm/SKILL.md)分工、集成和验收。如果 CLI 未自动发现技能，直接让它读取 `~/.agents/skills/herdr-swarm/SKILL.md`。可从命令面板搜索 `Swarm` 打开看板。
+## 看板与协作
 
 | 页面 | 用途 |
 | --- | --- |
@@ -126,8 +72,14 @@ access = "read"
 - 入口路径绑定、配置、消息正文、交付摘要和 Git 数据留在本机。不要发布安装目录、数据库、日志或私人截图。CLI 可能将处理的内容发给各自模型服务。发帖前应去除凭据及私有信息。
 - Pi 仅作成员。安装器只复制专用主机与扩展，保留全局 Pi、Codex 和 agy 设置。Pi 相关选项、版本与测试见[指南](LEARNING.md)。
 
-## 测试、升级与回退
+## 升级与回退
 
-在源码目录运行 `npm test`。测试使用临时项目和真实 Git，不调用模型。CI 在 Windows、macOS（Intel）与 Linux 执行后端测试和看板 VM 测试。在 [Actions](https://github.com/blastmann/herdr-swarm/actions/workflows/compatibility.yml) 选择 Run workflow 可切换到 Apple Silicon（arm64）。真实桌面渲染、已登录 CLI 和交互审批需在本机验证。
+升级前先收尾活动任务，备份原插件目录及本机状态目录。解压新版本时覆盖同名插件文件，保留本机生成的 `hub.json`。降级时恢复备份。使用源码安装器时，先预览差异，再使用 `--apply --replace`，被替换的文件会备份到 `~/.config/herdr-swarm/backups`。
 
-升级前结束活动群，备份本地配置、数据及工作树。涉及调度器（`dispatcher.py`）与启动提示识别模块的升级时，必须先结束或停掉旧活动群的调度器进程，避免旧进程驻留导致新策略不生效。先执行同样的 `--dry-run`。只有确认要替换列出的文件时才执行 `--apply --replace`，升级完成后再按需在私有 `config.toml` 中开启 `auto_trust_worktrees = true`。旧文件按相对路径保存在 `~/.config/herdr-swarm/backups`。回退时从对应备份恢复 Mod 和共享技能，或将新装的两个目录移出加载路径。无需停止 Core。详见[运行与验证说明](RECIPE.md)。
+默认状态目录是 `~/.config/herdr-swarm`。项目位置索引、SQLite 看板、派发记录和新工作树保存在本机。看板用项目代号展示当前项目。旧版受管安装继续使用已有看板和对应的工作树。只分发从源码构建的插件压缩包，避免上传使用过的安装目录。
+
+## 开发与打包
+
+在源码根目录用 `npm test` 运行 Python 和看板测试。运行 `python3 -B scripts/package_plugin.py` 生成独立插件包。打包脚本只读取清单内的运行文件、内置技能和许可证，检查内容后生成 ZIP 和 SHA-256 校验文件。
+
+基于 [Herdr Swarm 上游](https://github.com/shentry/herdr-swarm) 开发，采用 [MIT 许可证](LICENSE)。

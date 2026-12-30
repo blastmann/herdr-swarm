@@ -1,4 +1,4 @@
-"""Project aliases are granted only by the controller's private TOML registry."""
+"""Bind an explicit task to a verified local project or to a managed registry."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -60,28 +60,65 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def installation():
-    pin = local_path(Path(__file__).with_name("hub.json"))
+def installation(path=None):
+    pin = local_path(path or Path(__file__).with_name("hub.json"))
     if not pin.exists():
         return {}
     try:
         settings = json.loads(pin.read_text(encoding="utf-8"))
-        require(isinstance(settings, dict) and "hub" in settings and
-                all(isinstance(v, str) and Path(v).is_absolute() for v in settings.values()),
+        require(isinstance(settings, dict), "安装绑定无效，请重新安装")
+        if "hub" not in settings:
+            require(settings.pop("mode", None) == "current" and set(settings) == {"python", "state_dir"},
+                    "安装绑定无效，请重新安装")
+        require(all(isinstance(v, str) and Path(v).is_absolute() for v in settings.values()),
                 "安装绑定无效，请重新安装")
         return settings
     except (ValueError, OSError) as exc:
         raise Refused("无法读取安装绑定，请重新安装") from exc
 
 
-def controller_root() -> Path:
-    # Never infer the controller from the current project's working directory.
-    pin = installation()
-    if pin:
-        return local_path(Path(pin["hub"]))
-    location = Path(__file__).absolute()
-    require((location.parents[2] / "scripts/install.py").is_file(), "未绑定 homeManager")
-    return local_path(location.parents[3] / "homeManager")
+def controller_root() -> Path | None:
+    hub = installation().get("hub")
+    return local_path(Path(hub)) if hub else None
+
+
+def data_home() -> Path:
+    pinned = installation().get("state_dir")
+    return local_path(Path(pinned or os.environ.get("HERDR_SWARM_HOME") or Path.home() / ".config/herdr-swarm"))
+
+
+def project_directory(cwd, mode):
+    require(isinstance(cwd, (str, Path)) and Path(cwd).is_absolute(), "无法核实终端工作目录")
+    root = local_path(Path(cwd))
+    require(root.is_dir() and root != root.parent, "工作区目录不可用")
+    if mode == "code":
+        import gitflow
+        top = local_path(Path(gitflow.git(root, "rev-parse", "--show-toplevel")))
+        require(root.is_relative_to(top) and top != top.parent, "无法核实 Git 项目目录")
+        root = gitflow.root_dir(top)
+    return root
+
+
+def project_key(root):
+    info = root.stat()
+    identity = [os.path.normcase(str(root)), info.st_dev, info.st_ino]
+    return "project-" + digest(json.dumps(identity))[:20]
+
+
+def project_record(name):
+    require(re.fullmatch(r"project-[0-9a-f]{20}", name), "项目引用无效")
+    return local_path(data_home() / "projects" / (name + ".json"))
+
+
+def registry_config(hub):
+    if hub is None:
+        return {"version": 1}
+    path = local_path(hub / "config.toml")
+    require(path.is_file(), "主控入口缺少 config.toml", "missing_registry")
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except (ValueError, OSError) as exc:
+        raise Refused("工作区配置无法解析", "invalid_registry") from exc
 
 
 @dataclass(frozen=True)
@@ -96,12 +133,7 @@ class Workspace:
 class Registry:
     def __init__(self, hub=None):
         self.hub = controller_root() if hub is None else local_path(hub)
-        path = local_path(self.hub / "config.toml")
-        require(path.is_file(), "缺少 homeManager 根目录 config.toml", "missing_registry")
-        try:
-            cfg = tomllib.loads(path.read_text(encoding="utf-8-sig"))
-        except (ValueError, OSError) as exc:
-            raise Refused("工作区配置无法解析", "invalid_registry") from exc
+        cfg = registry_config(self.hub)
         require(type(cfg.get("version")) is int and cfg["version"] == 1, "不支持的工作区配置版本")
         self.projects = cfg.get("workspaces", {})
         opts = cfg.get("swarm", {})
@@ -137,9 +169,40 @@ class Registry:
                     and isinstance(item.get("path"), str) and item["path"].strip(), "请检查工作区别名、路径和权限")
 
     def list(self):
+        if self.hub is None:
+            return [{"id": "current", "access": "current"}]
         return [{"id": k, "access": item["access"]} for k, item in self.projects.items()]
 
+    def select(self, name, mode, cwd):
+        if self.hub is not None:
+            require(name, "请指定已登记的工作区别名", "unknown_workspace")
+            return self.resolve(name, mode)
+        require(name in (None, "current"), "仅可发起当前项目的任务", "unknown_workspace")
+        return self._current(project_directory(cwd, mode), mode)
+
+    def _current(self, root, mode):
+        require(mode in ("research", "code"), "无效的任务模式")
+        name = project_key(root)
+        access = "worktree" if mode == "code" else "read"
+        fingerprint = digest(json.dumps([name, access, self.policy]))
+        return Workspace(name, root, access, fingerprint, digest(name))
+
+    def remember(self, ws):
+        if self.hub is None:
+            from board import atomic_write_private
+            require(project_key(ws.root) == ws.id, "工作目录已变化")
+            atomic_write_private(project_record(ws.id), json.dumps(str(ws.root)))
+
     def resolve(self, name: str, mode: str, expected: str | None = None) -> Workspace:
+        if self.hub is None:
+            require(expected, "需要已绑定的任务", "unknown_workspace")
+            try:
+                path = json.loads(project_record(name).read_text(encoding="utf-8"))
+                ws = self._current(project_directory(path, "research"), mode)
+            except (OSError, ValueError, TypeError) as exc:
+                raise Refused("项目记录不可用", "registry_changed") from exc
+            require(ws.id == name and ws.fingerprint == expected, "项目目录或授权已经变化", "registry_changed")
+            return ws
         require(name in self.projects, "未注册工作区", "unknown_workspace")
         item = self.projects[name]
         require(mode in ("research", "code") and (mode == "research" or item["access"] == "worktree"),
@@ -165,9 +228,10 @@ class Registry:
         return Workspace(name, root, item["access"], signature, identity)
 
     def audit(self, sid, name, state):
-        destination = local_path(self.hub / ".homeManager" / "dispatch")
-        destination.mkdir(parents=True, exist_ok=True)
+        destination = local_path(data_home() / "dispatch")
+        destination.mkdir(parents=True, exist_ok=True, mode=0o700)
         ref = f"{sid}-{name}"
         require(re.fullmatch(r"sw-[a-f0-9]{8}-[a-z0-9_-]+", ref), "派发引用无效")
         record = local_path(destination / (ref + ".md"))
-        record.write_text(f"# Swarm · {sid}\n\n执行者引用 `{name}`\n\n{state}\n", encoding="utf-8")
+        from board import atomic_write_private
+        atomic_write_private(record, f"# Swarm · {sid}\n\n执行者引用 `{name}`\n\n{state}\n")

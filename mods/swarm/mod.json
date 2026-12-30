@@ -10,7 +10,7 @@
       "title": "Swarm · 打开协作看板",
       "command": "mod.open",
       "args": { "name": "swarm" },
-      "words": "swarm board homeManager 协作 看板 成员"
+      "words": "swarm board 协作 看板 成员"
     },
     {
       "title": "Swarm · 在新标签页打开看板",

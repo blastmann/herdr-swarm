@@ -1,4 +1,4 @@
-// homeManager Swarm · 原生协作看板
+// Herdr Swarm · 原生协作看板
 import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import {
   h_flex,
@@ -59,8 +59,8 @@ const DISPATCH_REVIEW = {
   accepted: "已复核",
 };
 const STATUS = { active: "进行中", paused: "已暂停", completed: "已完成", archived: "已归档" };
-const CONTROL_HINT = "请通过当前 homeManager 主控 Skill 建群、启动或管理成员、写入文档及集成提交。干预请在看板公开发帖。";
-const DISPATCH_CONTROL_HINT = "请通过当前 homeManager 主控 Skill 发起派发、复核结果或退回重做。干预请在看板公开发帖。";
+const CONTROL_HINT = "请让主控使用 herdr-swarm 技能建群、管理成员、更新文档或集成提交。可在看板公开发帖。";
+const DISPATCH_CONTROL_HINT = "请让主控使用 herdr-swarm 技能发起派发、复核结果或退回重做。可在看板公开发帖。";
 
 function workflowKind(swarm) {
   return swarm?.workflow === "dispatch" ? "dispatch" : "team";
@@ -99,6 +99,11 @@ function taskStatusMeta(c, status) {
 function displayText(value) {
   return String(value ?? "")
     .replace(/(?:\b[A-Za-z]:[\\/]|\\\\|~[\\/]|\/(?:Users|home|root|private|tmp|var|mnt|repo|workspace)\/)[^\r\n]*/gi, "[路径已隐藏]")
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[密钥已隐藏]")
+    .replace(/(?:bearer\s+|(?:api[_-]?key|password|token|secret)["']?\s*[:=]\s*)[^\r\n]*/gi, "[凭据已隐藏]")
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[\w-]{10,}/gi, "[凭据已隐藏]")
+    .replace(/[\w.+-]{1,128}@[\w.-]{1,255}\.[a-z]{2,}\b/gi, "[邮箱已隐藏]")
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[地址已隐藏]")
     .replace(/\bt[0-9][a-z0-9]*\b/gi, "[终端]");
 }
 
@@ -1166,8 +1171,20 @@ export default class SwarmPanel extends View {
     if (pin.python && !absolute(pin.python)) throw new Error("无效的 Python 绑定");
     if (pin.state_dir && !absolute(pin.state_dir)) throw new Error("无效的状态目录");
     // Older installs only pinned the hub. Do not accept executables from panel props.
+    let python = pin.python;
+    if (!python) {
+      // Probe before executing a command. Retrying a write could post it twice.
+      const candidates = windows ? ["python.exe", "python3.exe", "py.exe"] : ["python3", "python"];
+      for (const candidate of candidates) {
+        try {
+          const check = await exec(candidate, ["-I", "-B", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"]);
+          if (check.code === 0) { python = candidate; break; }
+        } catch { /* Not available on this host. */ }
+      }
+      if (!python) throw new Error("需要 Python 3.11 或更高版本");
+    }
     this.binding = {
-      python: pin.python || (windows ? "python3.exe" : "python3"),
+      python,
       events: (pin.state_dir || home() + "/.config/herdr-swarm") + "/events",
     };
     return this.binding;
@@ -1275,7 +1292,7 @@ export default class SwarmPanel extends View {
         if (generation !== this.generation) return;
         this.detail = this.drawer = this.diffSnapshot = null;
         this.reap = null;
-        this.error = "无法读取当前群，请刷新或联系 homeManager 主控检查授权。";
+        this.error = "无法读取当前群，请刷新或联系 主控检查授权。";
       } finally {
         if (generation === this.generation) {
           this.busy = false;
@@ -1658,7 +1675,7 @@ export default class SwarmPanel extends View {
       } catch {
         if (generation !== this.generation) return;
         this.busy = false;
-        this.error = "操作失败，请检查群状态或联系 homeManager 主控。";
+        this.error = "操作失败，请检查群状态或联系 主控。";
       }
       cx.notify();
     });
@@ -5976,7 +5993,7 @@ export default class SwarmPanel extends View {
               .min_w(160)
               .gap(3)
               .child(div().font_semibold().text_size(ty.heading).line_height(ty.lhTight).text_color(c.fg).child("工作区文档与交接"))
-              .child(div().whitespace_normal().text_size(ty.meta).text_color(c.muted).child("只读 · 更新请使用当前 homeManager 主控 Skill"))
+              .child(div().whitespace_normal().text_size(ty.meta).text_color(c.muted).child("只读 · 更新请使用当前主控的 herdr-swarm 技能"))
           )
           .child(
             div()
@@ -6121,7 +6138,9 @@ export default class SwarmPanel extends View {
       .child(div().text_size(ty.body).line_height(ty.lhProse).text_center().whitespace_normal().text_color(c.body).child(CONTROL_HINT))
       .child(div().text_size(ty.meta).line_height(ty.lhBody).text_center().whitespace_normal().text_color(c.muted).child("单人只读派发：通过主控说“找个人检查”即可创建，完成后由主控复核。"))
       .when(this.workspaces.length > 0, el => el.child(div().text_size(ty.meta).line_height(ty.lhBody).text_center().whitespace_normal().text_color(c.muted)
-        .child("可用项目 · " + this.workspaces.map(w => displayText(w.id)).join("、"))))
+        .child(this.workspaces.some(w => w.access === "current")
+          ? "当前项目模式 · 在项目终端中让主控读取插件内的 mods/swarm/SKILL.md"
+          : "可用项目 · " + this.workspaces.map(w => displayText(w.id)).join("、"))))
       .child(this.ghostBtn(c, ty, "empty-refresh", "刷新", "重新读取已有派发与协作群", (_e, cx) => this.refresh(cx)));
   }
 

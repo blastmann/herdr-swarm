@@ -1,6 +1,6 @@
 {
   "name": "herdr-swarm",
-  "version": "0.5.0",
+  "version": "0.1.0-rc.3",
   "type": "module",
   "description": "Interactive Codex, agy and Pi teams on a native Herdr board for Windows, macOS and Linux",
   "license": "MIT",
@@ -21,15 +21,12 @@
     "mods/swarm/main.js",
     "skills/herdr-swarm/SKILL.md",
     "scripts/install.py",
+    "scripts/package_plugin.py",
     "config.example.toml",
     "RECIPE.md",
     "LEARNING.md",
     "README.md",
     "LICENSE"
   ],
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/blastmann/herdr-swarm.git"
-  },
   "private": true
 }

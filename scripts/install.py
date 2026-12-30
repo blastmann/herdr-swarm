@@ -14,7 +14,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 if sys.version_info < (3, 11):
     sys.exit("Herdr Swarm requires Python 3.11 or newer.")
 sys.path.insert(0, str(PROJECT / "mods/swarm"))
-from registry import Refused, Registry, local_path
+from registry import Refused, Registry, installation, local_path
 
 MOD_FILES = (
     "mod.json",
@@ -79,11 +79,14 @@ def atomic_write(path: Path, data: bytes, mode: int) -> None:
             os.unlink(temporary)
 
 
-def build_file_plan(app_home, agents_dir):
+def build_file_plan(app_home, agents_dir, managed):
     files = [(PROJECT / "mods/swarm" / name, app_home / "mods/swarm" / name, 0o644)
              for name in MOD_FILES]
     skill = "skills/herdr-swarm/SKILL.md"
-    files.append((PROJECT / skill, agents_dir / skill, 0o644))
+    files.append((PROJECT / skill, app_home / "mods/swarm/SKILL.md", 0o644))
+    files.append((PROJECT / "LICENSE", app_home / "mods/swarm/LICENSE", 0o644))
+    if managed:
+        files.append((PROJECT / skill, agents_dir / skill, 0o644))
     return files
 
 
@@ -100,7 +103,8 @@ def preflight(files, replace: bool = False):
                 continue
             if not replace:
                 raise ValueError("Existing file differs; review it, then pass --replace")
-        changes.append((str(source.relative_to(PROJECT)), target, data, mode))
+        label = "mods/swarm/" + target.name if target.parent.name == "swarm" else str(source.relative_to(PROJECT))
+        changes.append((label, target, data, mode))
     return changes
 
 
@@ -126,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--apply", action="store_true", help="Write validated files")
     mode.add_argument("--dry-run", action="store_true", help="Preview changes without writing (default)")
     parser.add_argument("--replace", action="store_true", help="Allow overwriting modified target files (backs up first)")
-    parser.add_argument("--hub", type=Path, default=PROJECT.parent / "homeManager")
+    parser.add_argument("--hub", type=Path, help="Optional managed directory containing config.toml")
     parser.add_argument("--home", type=Path)
     parser.add_argument("--app-home", type=Path)
     args = parser.parse_args(argv)
@@ -136,16 +140,20 @@ def main(argv: list[str] | None = None) -> int:
         data_env = os.getenv("HERDR_SWARM_HOME") if not args.home else None
         app = safe_path((args.app_home or Path(app_env or home / ".config/herdr-app")).expanduser())
         state_dir = safe_path(Path(data_env or home / ".config/herdr-swarm").expanduser())
-        hub = safe_path(args.hub.expanduser())
-        if not safe_path(hub / "config.toml").is_file():
-            raise ValueError("Missing registry. Copy config.example.toml to config.toml in the --hub directory.")
-        Registry(hub)
-        files = build_file_plan(app, home / ".agents")
-        changes = preflight(files, replace=args.replace or not args.apply)
         pin = safe_path(app / "mods/swarm/hub.json")
-        # Avoid relying on a Finder/desktop-launcher PATH for the Python version.
-        binding = json.dumps({"hub": str(hub), "python": sys.executable,
-                              "state_dir": str(state_dir)}, ensure_ascii=False).encode("utf-8")
+        previous = installation(pin)
+        # Omission during an upgrade must never turn a managed installation into open mode.
+        hub = args.hub or (Path(previous["hub"]) if "hub" in previous else None)
+        if hub is not None:
+            hub = safe_path(hub.expanduser())
+            Registry(hub)
+        if not data_env and "state_dir" in previous:
+            state_dir = safe_path(Path(previous["state_dir"]))
+        files = build_file_plan(app, home / ".agents", managed=hub is not None)
+        changes = preflight(files, replace=args.replace or not args.apply)
+        settings = {"hub": str(hub)} if hub else {"mode": "current"}
+        settings.update(python=sys.executable, state_dir=str(state_dir))
+        binding = json.dumps(settings, ensure_ascii=False).encode("utf-8")
         if not pin.exists() or pin.read_bytes() != binding:
             if pin.exists() and args.apply and not args.replace:
                 raise ValueError("Installation is bound to another controller")

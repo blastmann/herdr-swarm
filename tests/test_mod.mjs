@@ -166,6 +166,7 @@ const sandbox = {
   theme: () => currentTheme || defaultTheme,
   settings: () => ({ zoom: 1 }),
   exec: async (command, args, options) => {
+    if (args[0] === "-I") return {code: command === "python.exe" ? 1 : 0};
     executions.push({ command, args, options });
     return mockResponse;
   },
@@ -199,10 +200,14 @@ const checkCx = {
 const view = new SwarmPanel();
 view.init({}, checkCx);
 assert.equal(executions.length, 0, "herdr-app check must have zero side effects");
+const pii = ["sample@" + "sample.invalid", "token=" + "private", [10, 1, 2, 3].join(".")];
+for (const example of pii) {
+  assert(!sandbox.displayText(example).includes(example), "do not display private values");
+}
 elements = [];
 assert.doesNotThrow(() => view.render());
 assert(find("empty-swarm") && !find("empty-create-swarm"));
-assert.match(labels(), /homeManager 主控 Skill/);
+assert.match(labels(), /主控使用 herdr-swarm 技能/);
 
 // 2. Render active heterogeneous swarm across Overview, Board, Members, Graph (Hive + Mentions + Replay) & Drawers
 mockTerminals = [
