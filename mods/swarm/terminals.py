@@ -12,7 +12,7 @@ import sys
 import time
 import uuid
 
-from registry import Refused, digest, local_path, require, same_location
+from registry import Refused, digest, local_path, project_directory, require, same_location
 
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 HC = shutil.which('hc') or shutil.which('herdr-core')
@@ -56,10 +56,16 @@ def app(t):
     return {"antigravity": "agy", "antigravity-cli": "agy"}.get(report.get("app"), report.get("app"))
 
 
-def check_controller(reg, t):
-    require(not t.get("parent") and app(t) in ("codex", "agy") and app(t) in reg.agents, "仅允许已注册的主控 CLI 根终端")
-    cwd = (t.get("foreground") or {}).get("cwd") or t["cwd"]
-    require(same_location(cwd, reg.hub), "需从已绑定的入口目录启动主控")
+def check_controller(reg, t, swarm=None):
+    require(not t.get("parent") and app(t) in ("codex", "agy") and app(t) in reg.agents, "请使用获准的 Codex 或 agy 根终端")
+    require(not (t.get("labels") or {}).get("hm.swarm"), "成员不能充当主控")
+    cwd = (t.get("foreground") or {}).get("cwd") or t.get("cwd")
+    if reg.hub is not None:
+        require(cwd and same_location(cwd, reg.hub), "需从已绑定的入口目录启动主控")
+    elif swarm is not None:
+        ws = reg.resolve(swarm["workspace_id"], swarm["mode"], swarm["fingerprint"])
+        require(same_location(project_directory(cwd, swarm["mode"]), ws.root), "主控项目已变化")
+    return cwd
 
 
 def live(swarm, rows, *, strict=False):
@@ -268,7 +274,7 @@ def root_plan(reg):
     require(not (os.environ.get("HC_TERMINAL_ID") or "").strip(),
             "仅允许从 Herdr 外部规划专用主控入口")
     require("codex" in reg.agents, "Codex 未在工作区配置中授权")
-    hub = local_path(reg.hub)
+    hub = reg.hub if reg.hub is not None else project_directory(Path.cwd(), "research")
     require(hub.is_dir(), "绑定入口目录不可用")
     require(HC, "缺少 Herdr Core")
     prog = _root_program(reg)

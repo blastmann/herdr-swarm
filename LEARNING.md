@@ -1,6 +1,6 @@
 # 0.4 使用指南
 
-在已绑定的 Herdr 入口根终端使用 Codex 或 agy，先向当前会话说明项目、目标和授权范围。例如注册了只读项目 `demo` 时可以这样说。
+在 Herdr 根终端使用 Codex 或 agy，先向当前会话说明项目、目标和授权范围。例如注册了只读项目 `demo` 时可以这样说。
 
 > 发起 Swarm，在 demo 做只读调研。Pi 担任研究员，检查重试策略和测试缺口，agy 独立验证。把结论、证据和待复查项留在看板。
 
@@ -13,7 +13,12 @@ Windows PowerShell 7，Python 3.11+。Pi 可选，建议 Node.js 24 和已配置
 ```powershell
 $ha = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME '.config/herdr-app' }
 $sw = Join-Path $ha 'mods/swarm/swarm.py'
-$py = (Get-Content -Raw -LiteralPath (Join-Path $ha 'mods/swarm/hub.json') | ConvertFrom-Json).python
+$pin = Join-Path $ha 'mods/swarm/hub.json'
+$py = if (Test-Path -LiteralPath $pin) {
+    (Get-Content -LiteralPath $pin -Raw | ConvertFrom-Json).python
+} else {
+    (Get-Command python.exe, python3.exe, py.exe -CommandType Application -ErrorAction Ignore | Select-Object -First 1).Source
+}
 & $py -X utf8 -B $sw doctor
 & $py -X utf8 -B $sw roles
 & $py -X utf8 -B $sw review status
@@ -34,7 +39,7 @@ python3 -X utf8 -B "$sw" review preview
 
 ## 启用和分工
 
-先备份私有 `config.toml`。参照[示例](config.example.toml)修改已有节，避免重复定义。把 `pi` 加到 `swarm.allowed_agents`，同时修改 `swarm.pi.enabled = true`。默认沿用本机 Pi 模型。需要覆盖时同时指定 `provider` 与 `model`。Codex 和 agy 的 `cli_permissions` 与 Pi 额度独立。
+本节适用于启用集中管理的安装。先备份私有 `config.toml`。参照[示例](config.example.toml)修改已有节，避免重复定义。把 `pi` 加到 `swarm.allowed_agents`，同时修改 `swarm.pi.enabled = true`。默认沿用本机 Pi 模型。需要覆盖时同时指定 `provider` 与 `model`。Codex 和 agy 的 `cli_permissions` 与 Pi 额度独立。
 
 | 专业角色 | 主要工作 | Pi 的工具上限 |
 | --- | --- | --- |

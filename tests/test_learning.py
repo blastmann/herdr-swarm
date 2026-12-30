@@ -260,7 +260,7 @@ stages=["implementation"]
         self.assertFalse(nightly.tick(reg,now,True)["eligible"])
 
     def test_legacy_backup_and_compatibility(self):
-        path=board.data_home()/"homeManager.sqlite3"
+        path=board.data_home()/"swarm.sqlite3"
         path.parent.mkdir()
         db=sqlite3.connect(path)
         db.executescript(board.SCHEMA_SQL)

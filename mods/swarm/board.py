@@ -2,7 +2,7 @@
 """Herdr Swarm core engine: multi-agent message board, heterogeneous CLI spawner, worktrees, and @mention wakeup."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import journal
 import os
@@ -11,17 +11,31 @@ import re
 import sqlite3
 import tempfile
 import time
-from registry import Refused as SwarmError, installation, local_path, require
+from registry import Refused as SwarmError, data_home, installation, local_path, require
 from typing import Any
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@([a-z0-9][a-z0-9_-]{0,23})(?![A-Za-z0-9_-])")
 RESERVED_NAMES = {"all", "user", "system", "candidate", "dispatcher"}
 
-def data_home() -> Path:
-    # The app, controller and Core-managed children may have different environments.
-    pinned = installation().get("state_dir")
-    return local_path(Path(pinned or os.environ.get("HERDR_SWARM_HOME") or Path.home() / ".config/herdr-swarm"))
+def database_path() -> Path:
+    base = data_home()
+    path = local_path(base / "swarm.sqlite3")
+    if path.exists() or "hub" not in installation() or not base.is_dir():
+        return path
+    # Older managed installs used a different database basename.
+    # Reuse it in place, including WAL files. Never select an unrelated database.
+    matches = []
+    for candidate in base.glob("*.sqlite3"):
+        candidate = local_path(candidate)
+        if not candidate.is_file():
+            continue
+        with closing(sqlite3.connect(candidate.as_uri() + "?mode=ro", uri=True)) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if {"swarms", "members", "posts", "deliveries"} <= tables:
+                matches.append(candidate)
+    require(len(matches) <= 1, "发现多个旧看板数据库，请核对数据目录")
+    return matches[0] if matches else path
 
 
 def atomic_write_private(path: Path, content: str) -> None:
@@ -190,7 +204,7 @@ def workflow(conn, sid):
 
 @contextmanager
 def connect_db(read=False):
-    path = local_path(data_home() / "homeManager.sqlite3")
+    path = database_path()
     if read:
         conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=8)
         conn.execute("PRAGMA query_only=ON")
@@ -218,7 +232,10 @@ def connect_db(read=False):
 def note(text: str) -> str:
     text = text.strip()
     require(0 < len(text) <= 5000 and not re.search(
-        r"(?i)(?:[a-z]:[\\/]|/(?:users|home)/|(?:\d{1,3}\.){3}\d{1,3}|bearer\s+|PRIVATE KEY|(?:api[_-]?key|password|token)\s*[:=]|\b(?:sk-|ghp_)[\w-]{10}|\x1b)", text),
+        r"(?i)(?:[a-z]:[\\/]|\\\\[^\\\s]+\\|/(?:users|home|root|private|mnt|tmp|var)/|"
+        r"(?:\d{1,3}\.){3}\d{1,3}|[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|bearer\s+|PRIVATE KEY|"
+        r"(?:api[_-]?key|password|token|secret)[\x22']?\s*[:=]|"
+        r"\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[\w-]{10}|\x1b)", text),
         "内容为空、过长或可能包含本机信息，请先脱敏")
     return text
 
@@ -301,7 +318,7 @@ def validate_member_name(name: str, allow_coordinator: bool = False) -> str:
     cleaned = (name or "").strip().lower().lstrip("@")
     if not NAME_RE.match(cleaned):
         raise SwarmError(
-            f"成员名称 '{name}' 无效：需为 1-24 位小写字母、数字、- 或 _，且以字母或数字开头。",
+            "成员名称无效，请使用 1-24 位小写字母、数字、- 或 _，以字母或数字开头。",
             "invalid_name",
         )
     if cleaned in RESERVED_NAMES:

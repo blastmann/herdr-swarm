@@ -1,4 +1,4 @@
-# Copy to the private controller directory as config.toml. No workspaces are enabled by default.
+# Optional managed mode only. Pass the directory containing this config.toml to --hub.
 version = 1
 
 [swarm]

@@ -108,7 +108,7 @@ def check(db,reg,sw,ws,name,role,args,storage):
     a = journal.assignment(db,sid,name)
     require(role=="verifier" and sw["mode"]=="code" and sw["review_status"]=="review"
             and "check" in roles.tools(reg,a["specialty"],sw["mode"]),"仅代码验证者可执行注册检查")
-    checks = reg.projects[ws.id].get("checks",{})
+    checks = reg.projects.get(ws.id, {}).get("checks",{})
     require(isinstance(checks,dict) and args.key in checks and re.fullmatch("[a-z][a-z0-9_-]{0,31}",args.key),
             "检查未登记")
     argv = checks[args.key]
@@ -201,7 +201,7 @@ def restore(db,sw,ws,rows,args,storage):
 
 
 def require_checks(db,reg,sw,ws):
-    checks = reg.projects[ws.id].get("checks",{})
+    checks = reg.projects.get(ws.id, {}).get("checks",{})
     require(isinstance(checks,dict),"注册检查配置无效")
     run = journal.run(db,sw["swarm_id"])
     latest = {}

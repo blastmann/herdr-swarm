@@ -297,7 +297,7 @@ class StartupTrustTests(unittest.TestCase):
         self.send.assert_not_called()
 
         # Verify sanitized audit file and journal event contain no paths or screen text.
-        audit_file = self.hub / ".homeManager" / "dispatch" / f"{self.sid}-api.md"
+        audit_file = board.data_home() / "dispatch" / f"{self.sid}-api.md"
         audit_text = audit_file.read_text(encoding="utf-8")
         self.assertIn("自动确认一次目录信任", audit_text)
         self.assertNotIn(term["cwd"], audit_text)

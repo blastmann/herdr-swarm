@@ -78,7 +78,7 @@ class InstallerTests(unittest.TestCase):
         other = self.home / "unrelated"
         other.mkdir()
         (other / "config.toml").write_text("invalid file", encoding="utf-8")
-        (other / "homeManager.sqlite3").write_bytes(b"should never open this")
+        (other / "swarm.sqlite3").write_bytes(b"should never open this")
         result = subprocess.run(
             [pin["python"], "-B", "-X", "utf8", str(mod / "swarm.py"), "snapshot"],
             cwd=other, env=dict(os.environ, HERDR_SWARM_HOME=str(other)),
@@ -95,6 +95,40 @@ class InstallerTests(unittest.TestCase):
         self.assertNotEqual(bad.returncode,0)
         self.assertIn("不支持的工作区配置版本",bad.stderr)
         self.assertFalse((self.app_home / "mods/swarm").exists())
+
+    def install_default(self, *args):
+        return subprocess.run(
+            [sys.executable, str(INSTALLER), "--home", str(self.home), *args],
+            cwd=self.home, capture_output=True, encoding="utf-8",
+        )
+
+    def test_install_without_controller_or_registry(self):
+        (self.home / "config.toml").write_text("unrelated config", encoding="utf-8")
+        self.assertEqual(self.install_default("--dry-run").returncode, 0)
+        self.assertFalse((self.app_home / "mods/swarm").exists())
+        result = self.install_default("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mod = self.app_home / "mods/swarm"
+        binding = json.loads((mod / "hub.json").read_text(encoding="utf-8"))
+        self.assertNotIn("hub", binding)
+        self.assertTrue((mod / "SKILL.md").is_file())
+        self.assertFalse((self.home / ".agents").exists())
+        self.assertEqual(binding["mode"], "current")
+        self.assertEqual(self.install_default("--apply").returncode, 0)
+        snap = subprocess.run([sys.executable, "-B", str(mod / "swarm.py"), "snapshot"],
+                              cwd=self.home, env={k:v for k,v in os.environ.items() if k!="HC_TERMINAL_ID"},
+                              capture_output=True, check=True)
+        self.assertEqual(json.loads(snap.stdout)["data"]["workspaces"][0]["id"], "current")
+
+    def test_managed_upgrade_remains_managed(self):
+        self.assertEqual(self.run_installer("--apply").returncode, 0)
+        pin = self.app_home / "mods/swarm/hub.json"
+        old = pin.read_bytes()
+        self.assertEqual(self.install_default("--apply", "--replace").returncode, 0)
+        self.assertEqual(pin.read_bytes(), old)
+        (self.home / "config.toml").write_text("invalid", encoding="utf-8")
+        self.assertNotEqual(self.install_default("--apply", "--replace").returncode, 0)
+        self.assertEqual(pin.read_bytes(), old)
 
     def test_dry_run_apply_idempotence_replace_backup_and_symlink_refusal(self) -> None:
         dry = self.run_installer("--dry-run")

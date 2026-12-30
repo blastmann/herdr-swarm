@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-from board import (connect_db, data_home, insert_post, note, serialize_swarm_detail,
+from board import (connect_db, data_home, database_path, insert_post, note, serialize_swarm_detail,
                    validate_member_name, workflow)
 import gitflow
 import journal
@@ -30,7 +30,12 @@ from terminals import exclusive
 
 
 def storage():
-    return str(local_path(Path.home() / ".herdr/worktrees/homeManager-swarm"))
+    db = database_path()
+    if db.name != "swarm.sqlite3":
+        legacy = local_path(Path.home() / ".herdr/worktrees" / (db.stem + "-swarm"))
+        if legacy.is_dir():
+            return str(legacy)
+    return str(local_path(data_home() / "worktrees"))
 
 
 def query(db, sid):
@@ -66,6 +71,7 @@ def controller(db, sid, reg, workspace, mode, goal, title, t, base, *, dispatch=
     agent = core.app(t)
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
+    reg.remember(workspace)
     now = time.time()
     db.execute("""INSERT INTO swarms(swarm_id,workspace_id,fingerprint,mode,base_sha,space_id,
                   title,goal,coordinator_address,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
@@ -91,8 +97,8 @@ def controller(db, sid, reg, workspace, mode, goal, title, t, base, *, dispatch=
 def dispatch(reg, args):
     """One read-only seat, same roster, launch, delivery and recovery as a team."""
     parent = core.current()
-    core.check_controller(reg, parent)
-    ws = reg.resolve(args.workspace_id, "research")
+    cwd = core.check_controller(reg, parent)
+    ws = reg.select(args.workspace_id, "research", cwd)
     goal = note(args.goal)
     title = note(args.title or goal[:50])
     args.name = validate_member_name(args.name)
@@ -131,8 +137,8 @@ def dispatch(reg, args):
 
 def begin(reg, args):
     t = core.current()
-    core.check_controller(reg, t)
-    ws = reg.resolve(args.workspace_id, args.mode)
+    cwd = core.check_controller(reg, t)
+    ws = reg.select(args.workspace_id, args.mode, cwd)
     goal = note(args.goal)
     title = note(args.title or goal[:50])
     sid = "sw-" + uuid.uuid4().hex[:8]
@@ -157,7 +163,8 @@ def pause(db, sid, reason):
 
 
 def bind_dispatcher(db, sid, reg, t):
-    daemon = core.start_dispatcher(t, sid, reg.hub)
+    cwd = reg.hub or project(reg, query(db, sid)).root
+    daemon = core.start_dispatcher(t, sid, cwd)
     db.execute("UPDATE swarms SET dispatcher=? WHERE swarm_id=?", (core.key(daemon), sid))
     db.commit()
 
@@ -173,7 +180,7 @@ def upgrade_paused_dispatcher(db,sw,reg,rows):
         return
     parent = running.get(sw["coordinator_address"])
     require(parent,"原主控离线，请改用 takeover")
-    core.check_controller(reg,parent)
+    core.check_controller(reg,parent,sw)
     bind_dispatcher(db,sw["swarm_id"],reg,parent)
 
 
@@ -182,7 +189,7 @@ def snapshot(reg, sid=None):
         require(not core.current().get("labels",{}).get("hm.swarm"),"成员请通过 board 读取本群")
     output = {"workspaces": reg.list(), "swarms": [], "active": None, "activeSwarm": None,
               "members": [], "posts": [], "edges": [], "installed_agents": []}
-    if not (data_home() / "homeManager.sqlite3").is_file():
+    if not database_path().is_file():
         return output
     with connect_db(read=True) as db:
         allowed = {}
@@ -236,7 +243,7 @@ def actor(db, sw, args):
                    (sw["swarm_id"], core.key(t))).fetchone()
     require(m and core.app(t) == m["agent_key"], "终端未绑定此群")
     if m["role"] == "coordinator":
-        core.check_controller(Registry(), t)
+        core.check_controller(Registry(), t, sw)
         require(core.key(t) == sw["coordinator_address"], "主控绑定已改变")
     else:
         members.valid(Registry(),m,journal.assignment(db,sw["swarm_id"],m["name"]))
@@ -255,7 +262,7 @@ def register_member(db, reg, sw, args):
     key,stage,spec = roles.select(reg,sw,args)
     if spec["extends"]=="ops_observer":
         ws = project(reg,sw)
-        require(ws.access=="read" and core.same_location(ws.root,reg.hub),
+        require(reg.hub is not None and ws.access=="read" and core.same_location(ws.root,reg.hub),
                 "运维观察员仅限显式注册为只读的入口目录")
     if workflow(db,sid)=="dispatch":
         require(sw["mode"]=="research" and role=="worker" and spec["extends"] in
@@ -368,7 +375,7 @@ def start_member(db, reg, sw, ws, parent, name, role, agent, argv, resume=False)
 
 def take_over(db, reg, sw, members):
     t = core.current()
-    core.check_controller(reg, t)
+    core.check_controller(reg, t, sw)
     sid = sw["swarm_id"]
     active = core.live(sw, members)
     require(sw["status"] in ("active", "paused") and sw["dispatcher"] not in active, "已有调度器或任务已结束")
@@ -597,7 +604,7 @@ def command(reg, args):
             probe = p.returncode==0 and json.loads(p.stdout).get("ok") is True
         except (OSError,ValueError,Refused,subprocess.TimeoutExpired):
             pass
-        return dict(version="0.5.0",core=bool(core.HC),pi_sdk=probe,pi_enabled="pi" in reg.agents,
+        return dict(version="0.1.0-rc.3",core=bool(core.HC),pi_sdk=probe,pi_enabled="pi" in reg.agents,
                     recycle=reg.recycle,
                     pi_request_limit=reg.pi_limit,
                     review=reg.nightly,roles=len(reg.roles),memory=reg.memory)
@@ -881,14 +888,14 @@ def parser():
     p.add_argument("--kind",choices=knowledge.KINDS,default="lesson")
     p = sub("init", False)
     p.add_argument("--bind-self", action="store_true", required=True)
-    p.add_argument("--workspace-id",required=True)
+    p.add_argument("--workspace-id", help="已登记的项目别名，独立模式默认使用当前项目")
     p.add_argument("--goal",required=True)
     p.add_argument("--title")
     p.add_argument("--mode",choices=("research","code"),default="research")
     p = sub("dispatch", False)
     p.add_argument("--bind-self",action="store_true",required=True)
     p.add_argument("--request-id",required=True)
-    p.add_argument("--workspace-id",required=True)
+    p.add_argument("--workspace-id", help="已登记的项目别名，独立模式默认使用当前项目")
     p.add_argument("--agent",required=True,choices=roles.AGENTS)
     p.add_argument("--name",default="worker")
     p.add_argument("--specialty",default="researcher")

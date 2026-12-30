@@ -22,7 +22,7 @@ class RootPlanTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.hub = Path(self.tmp.name).resolve() / "控制 台" / "home manager"
+        self.hub = Path(self.tmp.name).resolve() / "控制 台" / "sample console"
         self.other = Path(self.tmp.name).resolve() / "其他 项目"
         self.hub.mkdir(parents=True)
         self.other.mkdir(parents=True)
@@ -103,7 +103,7 @@ access = "read"
         self.spaces = [
             {
                 "id": "sp-other",
-                "name": "home manager",
+                "name": "sample console",
                 "active": True,
                 "folder": str(self.other),
                 "machine": None,
@@ -111,7 +111,7 @@ access = "read"
             },
             {
                 "id": "sp-remote",
-                "name": "home manager",
+                "name": "sample console",
                 "active": False,
                 "folder": str(self.hub),
                 "machine": "remote-box",
@@ -151,11 +151,11 @@ access = "read"
             ],
         )
         # Never creates SQLite DB on read-only root-plan.
-        self.assertFalse((board.data_home() / "homeManager.sqlite3").exists())
+        self.assertFalse((board.data_home() / "swarm.sqlite3").exists())
 
     def test_ambiguity_ignores_display_name_and_focus_and_uses_dedicated_space(self):
         self.spaces = [
-            {"id": "sp-1", "name": "home manager", "active": True, "folder": str(self.hub), "machine": None, "tabs": []},
+            {"id": "sp-1", "name": "sample console", "active": True, "folder": str(self.hub), "machine": None, "tabs": []},
             {"id": "sp-2", "name": "secondary", "active": False, "folder": str(self.hub), "machine": None, "tabs": []},
         ]
         fake_mod = types.SimpleNamespace(root_program=lambda reg: ["codex", "--no-daemon"])
@@ -171,7 +171,7 @@ access = "read"
         self.assertEqual(first["mount_certainty"], "dedicated_space")
         self.assertEqual(first["mount_reason"], "ambiguous_spaces")
         self.assertNotIn("控制", first["space_id"])
-        self.assertNotIn("home manager", first["space_id"])
+        self.assertNotIn("sample console", first["space_id"])
 
         # Reusing an existing dedicated space when it is the only match.
         self.spaces = [
@@ -235,7 +235,7 @@ access = "read"
         self.spaces = [
             {
                 "id": "sp-child-only",
-                "name": "home manager",
+                "name": "sample console",
                 "active": True,
                 "folder": "",
                 "machine": None,

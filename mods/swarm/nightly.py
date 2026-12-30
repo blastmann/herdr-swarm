@@ -10,7 +10,7 @@ import sys
 import time
 import uuid
 
-from board import connect_db, data_home
+from board import connect_db, data_home, database_path
 import gitflow
 import journal
 import terminals as core
@@ -118,7 +118,7 @@ def reserve(db,reg,now,ws,sid,cutoff,parent):
 
 
 def tick(reg,now,preview=False):
-    if not reg.nightly or now.hour<reg.hour or not (data_home()/"homeManager.sqlite3").is_file():
+    if not reg.nightly or now.hour<reg.hour or not database_path().is_file():
         return dict(eligible=0,launched=0)
     with connect_db(read=True) as db:
         choices = eligible(db,reg,now) if journal.available(db) else []
@@ -190,7 +190,7 @@ def rpc(reg,args,data):
 
 def service(reg,action):
     if action=="status":
-        if (data_home()/"homeManager.sqlite3").is_file():
+        if database_path().is_file():
             with connect_db(read=True) as db:
                 return status(db,reg)
         return status(None,reg)

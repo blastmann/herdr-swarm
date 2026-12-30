@@ -42,9 +42,9 @@ def git(cwd, *argv, payload=None):
 def root_dir(root):
     path = local_path(Path(root))
     ensure(same_location(path, local_path(Path(git(path,"rev-parse","--show-toplevel")))),
-           "只允许已注册的仓库顶层")
+           "需要 Git 仓库顶层目录")
     common = local_path(Path(git(path,"rev-parse","--path-format=absolute","--git-common-dir")))
-    ensure(same_location(common, local_path(path / ".git")), "须注册原始主仓库，禁止外部 Git 目录")
+    ensure(same_location(common, local_path(path / ".git")), "请使用主仓库，禁止外部 Git 目录")
     return path
 
 
